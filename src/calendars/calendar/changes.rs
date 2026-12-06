@@ -22,12 +22,13 @@
 //! println!("new state {}", out.new_state);
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
     calendars::JMAP_CALENDARS_CAPABILITY,
@@ -39,14 +40,42 @@ use crate::{
 };
 
 /// Failure causes during a JMAP `Calendar/changes` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapCalendarChangesError {
     /// The session names no account to address the call to.
-    #[error("JMAP Calendar/changes failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The inner generic changes coroutine failed.
-    #[error("JMAP Calendar/changes failed: {0}")]
-    Changes(#[from] JmapChangesError),
+    Changes(JmapChangesError),
+}
+
+impl fmt::Display for JmapCalendarChangesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Calendar/changes failed"),
+            Self::Changes(..) => f.write_str("JMAP Calendar/changes failed"),
+        }
+    }
+}
+
+impl Error for JmapCalendarChangesError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Changes(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarChangesError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapChangesError> for JmapCalendarChangesError {
+    fn from(err: JmapChangesError) -> Self {
+        Self::Changes(err)
+    }
 }
 
 /// Options for [`jmap_calendar_changes`].

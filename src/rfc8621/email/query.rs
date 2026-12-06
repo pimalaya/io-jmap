@@ -29,7 +29,7 @@
 //! println!("{} emails", out.emails.len());
 //! ```
 
-use core::ops::Not;
+use core::{error::Error, fmt, ops::Not};
 
 use alloc::{string::String, vec, vec::Vec};
 
@@ -37,7 +37,6 @@ use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -189,32 +188,73 @@ impl JmapEmailComparator {
 }
 
 /// Failure causes during a batched JMAP `Email/query` + `Email/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapEmailQueryError {
     /// The session names no account to address the call to.
-    #[error("JMAP Email/query failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The response carried no query response.
-    #[error("JMAP Email/query failed: missing Email/query response in method_responses")]
     MissingQueryResponse,
     /// The response carried no get response.
-    #[error("JMAP Email/query failed: missing Email/get response in method_responses")]
     MissingGetResponse,
     /// The inner send coroutine failed.
-    #[error("JMAP Email/query failed: {0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The query response could not be parsed.
-    #[error("JMAP Email/query failed: parse Email/query response: {0}")]
-    ParseQueryResponse(#[source] serde_json::Error),
+    ParseQueryResponse(serde_json::Error),
     /// The get response could not be parsed.
-    #[error("JMAP Email/query failed: parse Email/get response: {0}")]
-    ParseGetResponse(#[source] serde_json::Error),
+    ParseGetResponse(serde_json::Error),
     /// The server returned a method-level error for the query call.
-    #[error("JMAP Email/query failed: Email/query: {0}")]
     QueryMethod(JmapMethodError),
     /// The server returned a method-level error for the get call.
-    #[error("JMAP Email/query failed: Email/get: {0}")]
     GetMethod(JmapMethodError),
+}
+
+impl fmt::Display for JmapEmailQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/query failed"),
+            Self::MissingQueryResponse => f.write_str(
+                "JMAP Email/query failed: missing Email/query response in method_responses",
+            ),
+            Self::MissingGetResponse => f.write_str(
+                "JMAP Email/query failed: missing Email/get response in method_responses",
+            ),
+            Self::Send(..) => f.write_str("JMAP Email/query failed"),
+            Self::ParseQueryResponse(..) => {
+                f.write_str("JMAP Email/query failed: parse Email/query response")
+            }
+            Self::ParseGetResponse(..) => {
+                f.write_str("JMAP Email/query failed: parse Email/get response")
+            }
+            Self::QueryMethod(..) => f.write_str("JMAP Email/query failed: Email/query"),
+            Self::GetMethod(..) => f.write_str("JMAP Email/query failed: Email/get"),
+        }
+    }
+}
+
+impl Error for JmapEmailQueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::ParseQueryResponse(err) => Some(err),
+            Self::ParseGetResponse(err) => Some(err),
+            Self::QueryMethod(err) => Some(err),
+            Self::GetMethod(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailQueryError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapEmailQueryError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Options for [`jmap_email_query`].

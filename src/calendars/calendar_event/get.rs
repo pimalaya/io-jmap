@@ -26,13 +26,14 @@
 //! println!("{} events", out.events.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::Serialize;
-use thiserror::Error;
 
 use crate::{
     calendars::{JMAP_CALENDARS_CAPABILITY, calendar_event::JmapCalendarEvent},
@@ -45,17 +46,46 @@ use crate::{
 };
 
 /// Failure causes during a JMAP `CalendarEvent/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapCalendarEventGetError {
     /// The session names no account to address the call to.
-    #[error("JMAP CalendarEvent/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The method arguments could not be serialized.
-    #[error("JMAP CalendarEvent/get failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The inner generic get coroutine failed.
-    #[error("JMAP CalendarEvent/get failed: {0}")]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
+}
+
+impl fmt::Display for JmapCalendarEventGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP CalendarEvent/get failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP CalendarEvent/get failed: serialize args"),
+            Self::Get(..) => f.write_str("JMAP CalendarEvent/get failed"),
+        }
+    }
+}
+
+impl Error for JmapCalendarEventGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarEventGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapCalendarEventGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
 }
 
 /// Options for [`jmap_calendar_event_get`].

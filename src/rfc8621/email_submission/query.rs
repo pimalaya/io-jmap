@@ -22,13 +22,14 @@
 //! println!("{} submissions", out.submissions.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -94,39 +95,69 @@ pub struct JmapEmailSubmissionComparator {
 }
 
 /// Failure causes during a batched JMAP `EmailSubmission/query` + `/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapEmailSubmissionQueryError {
     /// The session names no account to address the call to.
-    #[error("JMAP EmailSubmission/query failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The response carried no query response.
-    #[error(
-        "JMAP EmailSubmission/query failed: missing EmailSubmission/query response in method_responses"
-    )]
     MissingQueryResponse,
     /// The response carried no get response.
-    #[error(
-        "JMAP EmailSubmission/query failed: missing EmailSubmission/get response in method_responses"
-    )]
     MissingGetResponse,
     /// The inner send coroutine failed.
-    #[error("JMAP EmailSubmission/query failed: {0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The method arguments could not be serialized.
-    #[error("JMAP EmailSubmission/query failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The query response could not be parsed.
-    #[error("JMAP EmailSubmission/query failed: parse EmailSubmission/query response: {0}")]
-    ParseQueryResponse(#[source] serde_json::Error),
+    ParseQueryResponse(serde_json::Error),
     /// The get response could not be parsed.
-    #[error("JMAP EmailSubmission/query failed: parse EmailSubmission/get response: {0}")]
-    ParseGetResponse(#[source] serde_json::Error),
+    ParseGetResponse(serde_json::Error),
     /// The server returned a method-level error for the query call.
-    #[error("JMAP EmailSubmission/query failed: EmailSubmission/query: {0}")]
     QueryMethod(JmapMethodError),
     /// The server returned a method-level error for the get call.
-    #[error("JMAP EmailSubmission/query failed: EmailSubmission/get: {0}")]
     GetMethod(JmapMethodError),
+}
+
+impl fmt::Display for JmapEmailSubmissionQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP EmailSubmission/query failed"),
+            Self::MissingQueryResponse => f.write_str("JMAP EmailSubmission/query failed: missing EmailSubmission/query response in method_responses"),
+            Self::MissingGetResponse => f.write_str("JMAP EmailSubmission/query failed: missing EmailSubmission/get response in method_responses"),
+            Self::Send(..) => f.write_str("JMAP EmailSubmission/query failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP EmailSubmission/query failed: serialize args"),
+            Self::ParseQueryResponse(..) => f.write_str("JMAP EmailSubmission/query failed: parse EmailSubmission/query response"),
+            Self::ParseGetResponse(..) => f.write_str("JMAP EmailSubmission/query failed: parse EmailSubmission/get response"),
+            Self::QueryMethod(..) => f.write_str("JMAP EmailSubmission/query failed: EmailSubmission/query"),
+            Self::GetMethod(..) => f.write_str("JMAP EmailSubmission/query failed: EmailSubmission/get"),
+        }
+    }
+}
+
+impl Error for JmapEmailSubmissionQueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseQueryResponse(err) => Some(err),
+            Self::ParseGetResponse(err) => Some(err),
+            Self::QueryMethod(err) => Some(err),
+            Self::GetMethod(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailSubmissionQueryError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapEmailSubmissionQueryError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Options for [`jmap_email_submission_query`].

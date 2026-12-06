@@ -29,6 +29,8 @@
 //! # let _ = coroutine;
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
@@ -36,7 +38,6 @@ use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc8620::{
@@ -54,23 +55,54 @@ pub struct JmapAddedItem {
 }
 
 /// Failure causes during a JMAP `Foo/queryChanges` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapQueryChangesError {
     /// The response carried no method response.
-    #[error("missing response in method_responses")]
     MissingResponse,
     /// The inner send coroutine failed.
-    #[error("{0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The method arguments could not be serialized.
-    #[error("serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The method response could not be parsed.
-    #[error("parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The server returned a method-level error.
-    #[error("{0}")]
-    Method(#[from] JmapMethodError),
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapQueryChangesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingResponse => f.write_str("missing response in method_responses"),
+            Self::Send(..) => f.write_str("send request"),
+            Self::SerializeArgs(..) => f.write_str("serialize args"),
+            Self::ParseResponse(..) => f.write_str("parse response"),
+            Self::Method(..) => f.write_str("method call refused"),
+        }
+    }
+}
+
+impl Error for JmapQueryChangesError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSendError> for JmapQueryChangesError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapQueryChangesError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
 }
 
 /// Options for [`jmap_query_changes`].

@@ -27,7 +27,7 @@
 //! println!("uploaded blob {}", out.blob_id);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
@@ -39,29 +39,56 @@ use io_http::{
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use thiserror::Error;
 use url::Url;
 
 use io_http::rfc3986::redact::HttpUrlLog;
 
 /// Failure causes during the JMAP blob-upload flow.
-#[derive(Error)]
 pub enum JmapBlobUploadError {
     /// The content type holds a CR, LF or NUL (RFC 9110 §5.5).
-    #[error("JMAP blob-upload failed: invalid content type")]
     InvalidContentType,
     /// The server answered with a non-2xx status.
-    #[error("JMAP blob-upload failed: HTTP {0}")]
     HttpStatus(u16),
     /// The server answered with a redirect, to this URL.
-    #[error("JMAP blob-upload failed: unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed.
-    #[error("JMAP blob-upload failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
     /// The method response could not be parsed.
-    #[error("JMAP blob-upload failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
+}
+
+impl fmt::Display for JmapBlobUploadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidContentType => {
+                f.write_str("JMAP blob-upload failed: invalid content type")
+            }
+            Self::HttpStatus(status) => write!(f, "JMAP blob-upload failed: HTTP {status}"),
+            Self::UnexpectedRedirect(url) => write!(
+                f,
+                "JMAP blob-upload failed: unexpected redirect to {}",
+                HttpUrlLog(url.as_str())
+            ),
+            Self::Send(..) => f.write_str("JMAP blob-upload failed"),
+            Self::ParseResponse(..) => f.write_str("JMAP blob-upload failed: parse response"),
+        }
+    }
+}
+
+impl Error for JmapBlobUploadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for JmapBlobUploadError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl fmt::Debug for JmapBlobUploadError {

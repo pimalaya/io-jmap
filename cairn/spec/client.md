@@ -22,7 +22,7 @@ How a caller runs the methods without writing a host: the `JmapClient` and `Jmap
 - THEN the error converted to `JmapClientError` gives `None` from `http_send_error`
 
 ### Requirement: The std client keeps one connection per origin
-`JmapClientStd` SHALL answer the requests of `Http` with io-http's `HttpClientStd`, its `HttpLayer` keeping one connection per origin over pimalaya-stream's `NetHost`, a read waiting `read_timeout` (60 s by default), so that an upload or download URL on another host than the API needs no second client. `JmapClientStd::connect` SHALL build the client and read the session. `JmapClientStd` SHALL keep a watch on every source its `event_source_open` gave, and close the stream of one dropped before its end when its next request runs; a source opened through `run` has no watch, and keeps its connection until closed or the client is dropped. The crate SHALL pick no TLS provider.
+`JmapClientStd` SHALL answer the requests of `Http` with io-http's `HttpClientStd`, its `HttpLayer` keeping one connection per origin over pimalaya-stream's `NetHost`, a read waiting `read_timeout` (60 s by default), so that an upload or download URL on another host than the API needs no second client. `JmapClientStd::connect` SHALL build the client and read the session; its options keep the name `JmapClientStdConnectOptions`, where the family's other HTTP crates name theirs `XClientStdOptions`, because they are what `connect` takes, as the connect options of the socket crates. `JmapClientStd` SHALL keep a watch on every source its `event_source_open` gave, and close the stream of one dropped before its end when its next request runs; a source opened through `run` has no watch, and keeps its connection until closed or the client is dropped. The crate SHALL pick no TLS provider.
 
 #### Scenario: Blobs on another host
 - GIVEN a session whose download URL names another host than its API URL
@@ -39,3 +39,19 @@ A host answering the requests of `Http` SHALL hand a 3xx response back unchanged
 - GIVEN the default `JmapClientStdConnectOptions`
 - WHEN a `JmapClientStd` is built
 - THEN its layer offers `http/1.1`
+
+### Requirement: A host resends only safe requests
+A host MAY send a safe request once more on a new connection when a reused one fails before any byte of the response, as io-http's layer does for a GET (the session, a blob download, the event source). It SHALL NOT send a write again: every method call and every blob upload is a POST, which, lost that way, is written once and fails with the network error that lost it, which `JmapClientError::http_send_error` finds. The docs of `JmapClient` and `JmapClientAsync` SHALL say so, its first attempt possibly having landed.
+
+#### Scenario: A method call lost with a reused connection
+- GIVEN a server closing a kept-alive connection as a method call arrives
+- WHEN the layer finds the connection lost before any byte of the response
+- THEN the call fails with the network error, sent once
+
+### Requirement: An error message says its own level once
+Every error SHALL be written by hand, with its own `Display` and `Error`. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (a server's set error, a type name) MAY print it. The generic coroutines' `Send` and `Method` variants SHALL keep `JmapSendError` and `JmapMethodError` in the chain, so that a caller finds them by downcasting.
+
+#### Scenario: A lost connection under Mailbox/get
+- GIVEN a `Mailbox/get` whose exchange fails to connect
+- WHEN its error chain is walked through `source()`
+- THEN it reads "JMAP Mailbox/get failed", "send request", "JMAP send failed", then io-http's levels, none repeating the next

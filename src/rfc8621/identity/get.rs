@@ -22,12 +22,13 @@
 //! println!("{} identities", out.identities.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -41,14 +42,42 @@ use crate::{
 };
 
 /// Failure causes during a JMAP `Identity/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapIdentityGetError {
     /// The session names no account to address the call to.
-    #[error("JMAP Identity/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The inner generic get coroutine failed.
-    #[error("JMAP Identity/get failed: {0}")]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
+}
+
+impl fmt::Display for JmapIdentityGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Identity/get failed"),
+            Self::Get(..) => f.write_str("JMAP Identity/get failed"),
+        }
+    }
+}
+
+impl Error for JmapIdentityGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapIdentityGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapIdentityGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
 }
 
 /// Options for [`jmap_identity_get`].

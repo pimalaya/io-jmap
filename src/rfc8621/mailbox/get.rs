@@ -20,12 +20,13 @@
 //! println!("{} mailboxes", out.mailboxes.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -40,14 +41,42 @@ use crate::{
 };
 
 /// Failure causes during a JMAP `Mailbox/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapMailboxGetError {
     /// The session names no account to address the call to.
-    #[error("JMAP Mailbox/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The inner generic get coroutine failed.
-    #[error("JMAP Mailbox/get failed: {0}")]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
+}
+
+impl fmt::Display for JmapMailboxGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Mailbox/get failed"),
+            Self::Get(..) => f.write_str("JMAP Mailbox/get failed"),
+        }
+    }
+}
+
+impl Error for JmapMailboxGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapMailboxGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapMailboxGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
 }
 
 /// Options for [`jmap_mailbox_get`].

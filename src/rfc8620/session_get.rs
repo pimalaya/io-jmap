@@ -29,7 +29,9 @@
 //! println!("{session:?}");
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
+
+use alloc::string::String;
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::rfc3986::redact::HttpUrlLog;
@@ -42,7 +44,6 @@ use io_http::{
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc8620::session::JmapSession;
@@ -51,22 +52,57 @@ use crate::rfc8620::session::JmapSession;
 pub const JMAP_SESSION_MAX_REDIRECTS: usize = 5;
 
 /// Failure causes during the JMAP session-get flow.
-#[derive(Error)]
 pub enum JmapSessionGetError {
     /// The server answered with a non-2xx status.
-    #[error("JMAP session-get failed: HTTP {0}")]
     HttpStatus(u16),
     /// The server redirected and the host decided to stop (by default on
     /// another origin), or past [`JMAP_SESSION_MAX_REDIRECTS`]: this URL is
     /// the redirect not followed.
-    #[error("JMAP session-get failed: unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed.
-    #[error("JMAP session-get failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
     /// The session object could not be parsed.
-    #[error("JMAP session-get failed: parse session: {0}")]
-    ParseSession(#[source] serde_json::Error),
+    ParseSession(serde_json::Error),
+    /// The session, fetched over https, names this URL of another scheme
+    /// to send the credential to (its API, download, upload or event
+    /// source URL).
+    InsecureUrl(String),
+}
+
+impl fmt::Display for JmapSessionGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => write!(f, "JMAP session-get failed: HTTP {status}"),
+            Self::UnexpectedRedirect(url) => write!(
+                f,
+                "JMAP session-get failed: unexpected redirect to {}",
+                HttpUrlLog(url.as_str())
+            ),
+            Self::Send(..) => f.write_str("JMAP session-get failed"),
+            Self::ParseSession(..) => f.write_str("JMAP session-get failed: parse session"),
+            Self::InsecureUrl(url) => write!(
+                f,
+                "JMAP session-get failed: session URL {} is not https",
+                HttpUrlLog(url)
+            ),
+        }
+    }
+}
+
+impl Error for JmapSessionGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::ParseSession(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for JmapSessionGetError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl fmt::Debug for JmapSessionGetError {
@@ -79,6 +115,10 @@ impl fmt::Debug for JmapSessionGetError {
                 .finish(),
             Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
             Self::ParseSession(err) => f.debug_tuple("ParseSession").field(err).finish(),
+            Self::InsecureUrl(url) => f
+                .debug_tuple("InsecureUrl")
+                .field(&HttpUrlLog(url))
+                .finish(),
         }
     }
 }
@@ -93,6 +133,10 @@ impl fmt::Debug for JmapSessionGetError {
 /// [`HttpRedirectDecision::FollowWithAuth`] on the same origin and
 /// [`HttpRedirectDecision::Stop`] on another, and is followed as the host
 /// decides, [`JMAP_SESSION_MAX_REDIRECTS`] times at most.
+///
+/// A session fetched over https whose API, download, upload or event
+/// source URL is not https fails with [`JmapSessionGetError::InsecureUrl`]:
+/// the credential would go to it in clear.
 pub async fn jmap_session_get<V>(
     io: Io<V>,
     http_auth: &SecretString,
@@ -141,8 +185,41 @@ where
             return Err(JmapSessionGetError::HttpStatus(*response.status));
         }
 
-        return serde_json::from_slice(&response.body).map_err(JmapSessionGetError::ParseSession);
+        let session: JmapSession =
+            serde_json::from_slice(&response.body).map_err(JmapSessionGetError::ParseSession)?;
+
+        if send.request.url.scheme() == "https"
+            && let Some(url) = jmap_session_insecure_url(&session)
+        {
+            return Err(JmapSessionGetError::InsecureUrl(url.into()));
+        }
+
+        return Ok(session);
     }
+}
+
+/// The first URL of `session` a request carries the credential to whose
+/// scheme is not https, if any. A URL naming no scheme (an empty template)
+/// is never requested, so it is left alone.
+fn jmap_session_insecure_url(session: &JmapSession) -> Option<&str> {
+    let urls = [
+        session.api_url.as_str(),
+        session.download_url.as_str(),
+        session.upload_url.as_str(),
+        session.event_source_url.as_str(),
+    ];
+
+    urls.into_iter().find(|url| {
+        let Some((scheme, _)) = url.split_once(':') else {
+            return false;
+        };
+
+        let mut chars = scheme.chars();
+        let first = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+        let rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+
+        first && rest && !scheme.eq_ignore_ascii_case("https")
+    })
 }
 
 /// What [`jmap_session_get`] proposes for `redirect`: to follow it with the
@@ -444,5 +521,52 @@ mod tests {
         ));
         let written = String::from_utf8(written).unwrap();
         assert_eq!(written.matches("GET ").count(), 1, "{written}");
+    }
+
+    /// A session fetched over https naming an `http` URL for the API,
+    /// the downloads, the uploads or the event source is refused: the
+    /// credential would go to it in clear.
+    #[test]
+    fn an_https_session_naming_http_urls_is_refused() {
+        let urls = [
+            "https://api.example.com/jmap/\"",
+            "https://api.example.com/jmap/download/",
+            "https://api.example.com/jmap/upload/",
+            "https://api.example.com/jmap/eventsource/",
+        ];
+
+        for url in urls {
+            let session = String::from_utf8(session_json().to_vec()).unwrap();
+            let insecure = url.replacen("https://", "http://", 1);
+            let session = session.replacen(url, &insecure, 1);
+            assert_ne!(session.as_bytes(), session_json());
+
+            match run(ok(session.as_bytes())) {
+                Err(JmapSessionGetError::InsecureUrl(found)) => {
+                    assert!(found.starts_with("http://api.example.com/jmap/"));
+                }
+                other => panic!("expected InsecureUrl for {url}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A session fetched over plain http, which the caller chose, keeps its
+    /// http URLs.
+    #[test]
+    fn an_http_session_keeps_its_http_urls() {
+        let session = String::from_utf8(session_json().to_vec()).unwrap();
+        let session = session.replace("https://", "http://");
+        let url = "http://api.example.com/".parse().unwrap();
+        let run = session_get(&url, vec![ok(session.as_bytes())]);
+        let session = run.output.unwrap();
+        assert_eq!(session.api_url.scheme(), "http");
+    }
+
+    /// The refusal shows the URL without its query values.
+    #[test]
+    fn insecure_url_error_keeps_no_query() {
+        let err = JmapSessionGetError::InsecureUrl("http://a.example/?token=s3cr3t".into());
+        assert!(!err.to_string().contains("s3cr3t"), "{err}");
+        assert!(!format!("{err:?}").contains("s3cr3t"), "{err:?}");
     }
 }

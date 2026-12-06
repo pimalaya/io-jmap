@@ -45,7 +45,8 @@ use io_jmap::{
         },
     },
     rfc8620::{
-        changes::JmapChangesOutput, error::JmapMethodError, session::JmapSession, set::JmapSetError,
+        changes::JmapChangesOutput, error::JmapMethodError, get::JmapGetError,
+        session::JmapSession, set::JmapSetError,
     },
 };
 use secrecy::SecretString;
@@ -252,7 +253,7 @@ fn calendar_get_method_error() {
     }"#;
 
     match run_calendar_get(body, JmapCalendarGetOptions::default()) {
-        (_, Err(JmapCalendarGetError::Get(err))) => {
+        (_, Err(JmapCalendarGetError::Get(JmapGetError::Method(err)))) => {
             assert!(err.to_string().contains("invalidArguments"), "{err}");
         }
         (_, other) => panic!("unexpected result: {other:?}"),

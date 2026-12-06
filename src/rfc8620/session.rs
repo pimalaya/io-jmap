@@ -1,14 +1,16 @@
 //! JMAP session object (RFC 8620 §2): the account map and capability set
 //! returned by the well-known session URL.
 
-use core::fmt::{self, Write};
+use core::{
+    error::Error,
+    fmt::{self, Write},
+};
 
 use alloc::{collections::BTreeMap, string::String};
 
 use io_http::rfc3986::redact::HttpUrlLog;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thiserror::Error;
 use url::{ParseError, Url};
 
 use crate::rfc8620::{JMAP_CORE_CAPABILITY, JmapCoreCapability};
@@ -111,12 +113,19 @@ impl JmapSession {
 }
 
 /// The session names no primary account for a capability (RFC 8620 §2).
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-#[error("no primary account for the capability {0}")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JmapSessionAccountError(
     /// The capability URN.
     pub String,
 );
+
+impl fmt::Display for JmapSessionAccountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no primary account for the capability {}", self.0)
+    }
+}
+
+impl Error for JmapSessionAccountError {}
 
 /// One RFC 6570 template variable as a URL component: everything outside
 /// the RFC 3986 unreserved set percent-encoded, an id being opaque and

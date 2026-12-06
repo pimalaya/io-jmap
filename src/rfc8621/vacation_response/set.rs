@@ -25,7 +25,7 @@
 //! println!("updated: {updated:?}");
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
@@ -34,7 +34,6 @@ use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -123,29 +122,73 @@ impl fmt::Display for JmapVacationResponseSetItemError {
 }
 
 /// Failure causes during a JMAP `VacationResponse/set` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapVacationResponseSetError {
     /// The session names no account to address the call to.
-    #[error("JMAP VacationResponse/set failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The server refused the update, leaving the singleton as it was.
-    #[error("JMAP VacationResponse/set failed: {0}")]
     NotUpdated(JmapVacationResponseSetItemError),
     /// The response carried no method response.
-    #[error("JMAP VacationResponse/set failed: missing response in method_responses")]
     MissingResponse,
     /// The inner send coroutine failed.
-    #[error("JMAP VacationResponse/set failed: {0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The method arguments could not be serialized.
-    #[error("JMAP VacationResponse/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The method response could not be parsed.
-    #[error("JMAP VacationResponse/set failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The server returned a method-level error.
-    #[error("JMAP VacationResponse/set failed: {0}")]
-    Method(#[from] JmapMethodError),
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapVacationResponseSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP VacationResponse/set failed"),
+            Self::NotUpdated(refusal) => write!(f, "JMAP VacationResponse/set failed: {refusal}"),
+            Self::MissingResponse => f.write_str(
+                "JMAP VacationResponse/set failed: missing response in method_responses",
+            ),
+            Self::Send(..) => f.write_str("JMAP VacationResponse/set failed"),
+            Self::SerializeArgs(..) => {
+                f.write_str("JMAP VacationResponse/set failed: serialize args")
+            }
+            Self::ParseResponse(..) => {
+                f.write_str("JMAP VacationResponse/set failed: parse response")
+            }
+            Self::Method(..) => f.write_str("JMAP VacationResponse/set failed"),
+        }
+    }
+}
+
+impl Error for JmapVacationResponseSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapVacationResponseSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapVacationResponseSetError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapVacationResponseSetError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
 }
 
 jmap_call_error!(JmapVacationResponseSetError);

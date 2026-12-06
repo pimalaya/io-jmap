@@ -41,9 +41,9 @@
 //! [`HttpLayer`]: io_http::layer::HttpLayer
 //! [`HttpClientStd`]: io_http::client::HttpClientStd
 
-use core::future::Future;
 #[cfg(feature = "std")]
-use core::{fmt, time::Duration};
+use core::time::Duration;
+use core::{error::Error, fmt, future::Future};
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 
@@ -62,7 +62,6 @@ use log::debug;
 #[cfg(feature = "std")]
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::SecretString;
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -103,154 +102,105 @@ use crate::{
 pub const IO: Io<Http> = Io::new();
 
 /// Errors returned by the client surfaces.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapClientError {
     /// The raw send coroutine failed.
-    #[error(transparent)]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The generic `Foo/get` coroutine failed.
-    #[error(transparent)]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
     /// The generic `Foo/set` coroutine failed.
-    #[error(transparent)]
-    Set(#[from] JmapSetError),
+    Set(JmapSetError),
     /// The generic `Foo/changes` coroutine failed.
-    #[error(transparent)]
-    Changes(#[from] JmapChangesError),
+    Changes(JmapChangesError),
     /// The generic `Foo/query` coroutine failed.
-    #[error(transparent)]
-    Query(#[from] JmapQueryError),
+    Query(JmapQueryError),
     /// The generic `Foo/queryChanges` coroutine failed.
-    #[error(transparent)]
-    QueryChanges(#[from] JmapQueryChangesError),
+    QueryChanges(JmapQueryChangesError),
     /// The session fetch coroutine failed.
-    #[error(transparent)]
-    SessionGet(#[from] JmapSessionGetError),
+    SessionGet(JmapSessionGetError),
     /// The blob upload coroutine failed.
-    #[error(transparent)]
-    BlobUpload(#[from] JmapBlobUploadError),
+    BlobUpload(JmapBlobUploadError),
     /// The blob download coroutine failed.
-    #[error(transparent)]
-    BlobDownload(#[from] JmapBlobDownloadError),
+    BlobDownload(JmapBlobDownloadError),
     /// The Event Source coroutines failed.
-    #[error(transparent)]
-    EventSource(#[from] JmapEventSourceError),
+    EventSource(JmapEventSourceError),
     /// The `PushSubscription/get` coroutine failed.
-    #[error(transparent)]
-    PushSubscriptionGet(#[from] JmapPushSubscriptionGetError),
+    PushSubscriptionGet(JmapPushSubscriptionGetError),
     /// The `PushSubscription/set` coroutine failed.
-    #[error(transparent)]
-    PushSubscriptionSet(#[from] JmapPushSubscriptionSetError),
+    PushSubscriptionSet(JmapPushSubscriptionSetError),
     /// The `Mailbox/get` coroutine failed.
-    #[error(transparent)]
-    MailboxGet(#[from] JmapMailboxGetError),
+    MailboxGet(JmapMailboxGetError),
     /// The `Mailbox/query` coroutine failed.
-    #[error(transparent)]
-    MailboxQuery(#[from] JmapMailboxQueryError),
+    MailboxQuery(JmapMailboxQueryError),
     /// The `Mailbox/set` coroutine failed.
-    #[error(transparent)]
-    MailboxSet(#[from] JmapMailboxSetError),
+    MailboxSet(JmapMailboxSetError),
     /// The `Mailbox/changes` coroutine failed.
-    #[error(transparent)]
-    MailboxChanges(#[from] JmapMailboxChangesError),
+    MailboxChanges(JmapMailboxChangesError),
     /// The `Email/get` coroutine failed.
-    #[error(transparent)]
-    EmailGet(#[from] JmapEmailGetError),
+    EmailGet(JmapEmailGetError),
     /// The `Email/query` coroutine failed.
-    #[error(transparent)]
-    EmailQuery(#[from] JmapEmailQueryError),
+    EmailQuery(JmapEmailQueryError),
     /// The `Email/set` coroutine failed.
-    #[error(transparent)]
-    EmailSet(#[from] JmapEmailSetError),
+    EmailSet(JmapEmailSetError),
     /// The `Email/changes` coroutine failed.
-    #[error(transparent)]
-    EmailChanges(#[from] JmapEmailChangesError),
+    EmailChanges(JmapEmailChangesError),
     /// The `Email/copy` coroutine failed.
-    #[error(transparent)]
-    EmailCopy(#[from] JmapEmailCopyError),
+    EmailCopy(JmapEmailCopyError),
     /// The `Email/import` coroutine failed.
-    #[error(transparent)]
-    EmailImport(#[from] JmapEmailImportError),
+    EmailImport(JmapEmailImportError),
     /// The `Email/parse` coroutine failed.
-    #[error(transparent)]
-    EmailParse(#[from] JmapEmailParseError),
+    EmailParse(JmapEmailParseError),
     /// The `Thread/get` coroutine failed.
-    #[error(transparent)]
-    ThreadGet(#[from] JmapThreadGetError),
+    ThreadGet(JmapThreadGetError),
     /// The `Thread/changes` coroutine failed.
-    #[error(transparent)]
-    ThreadChanges(#[from] JmapThreadChangesError),
+    ThreadChanges(JmapThreadChangesError),
     /// The `Identity/get` coroutine failed.
-    #[error(transparent)]
-    IdentityGet(#[from] JmapIdentityGetError),
+    IdentityGet(JmapIdentityGetError),
     /// The `Identity/set` coroutine failed.
-    #[error(transparent)]
-    IdentitySet(#[from] JmapIdentitySetError),
+    IdentitySet(JmapIdentitySetError),
     /// The `EmailSubmission/get` coroutine failed.
-    #[error(transparent)]
-    EmailSubmissionGet(#[from] JmapEmailSubmissionGetError),
+    EmailSubmissionGet(JmapEmailSubmissionGetError),
     /// The `EmailSubmission/query` coroutine failed.
-    #[error(transparent)]
-    EmailSubmissionQuery(#[from] JmapEmailSubmissionQueryError),
+    EmailSubmissionQuery(JmapEmailSubmissionQueryError),
     /// The `EmailSubmission/set` coroutine failed.
-    #[error(transparent)]
-    EmailSubmissionSet(#[from] JmapEmailSubmissionSetError),
+    EmailSubmissionSet(JmapEmailSubmissionSetError),
     /// The `EmailSubmission/set` cancel coroutine failed.
-    #[error(transparent)]
-    EmailSubmissionCancel(#[from] JmapEmailSubmissionCancelError),
+    EmailSubmissionCancel(JmapEmailSubmissionCancelError),
     /// The `VacationResponse/get` coroutine failed.
-    #[error(transparent)]
-    VacationResponseGet(#[from] JmapVacationResponseGetError),
+    VacationResponseGet(JmapVacationResponseGetError),
     /// The `VacationResponse/set` coroutine failed.
-    #[error(transparent)]
-    VacationResponseSet(#[from] JmapVacationResponseSetError),
+    VacationResponseSet(JmapVacationResponseSetError),
     /// The `AddressBook/get` coroutine failed.
-    #[error(transparent)]
-    AddressBookGet(#[from] JmapAddressBookGetError),
+    AddressBookGet(JmapAddressBookGetError),
     /// The `AddressBook/set` coroutine failed.
-    #[error(transparent)]
-    AddressBookSet(#[from] JmapAddressBookSetError),
+    AddressBookSet(JmapAddressBookSetError),
     /// The `AddressBook/changes` coroutine failed.
-    #[error(transparent)]
-    AddressBookChanges(#[from] JmapAddressBookChangesError),
+    AddressBookChanges(JmapAddressBookChangesError),
     /// The `ContactCard/get` coroutine failed.
-    #[error(transparent)]
-    ContactCardGet(#[from] JmapContactCardGetError),
+    ContactCardGet(JmapContactCardGetError),
     /// The `ContactCard/query` coroutine failed.
-    #[error(transparent)]
-    ContactCardQuery(#[from] JmapContactCardQueryError),
+    ContactCardQuery(JmapContactCardQueryError),
     /// The `ContactCard/set` coroutine failed.
-    #[error(transparent)]
-    ContactCardSet(#[from] JmapContactCardSetError),
+    ContactCardSet(JmapContactCardSetError),
     /// The `ContactCard/changes` coroutine failed.
-    #[error(transparent)]
-    ContactCardChanges(#[from] JmapContactCardChangesError),
+    ContactCardChanges(JmapContactCardChangesError),
     /// The `ContactCard/copy` coroutine failed.
-    #[error(transparent)]
-    ContactCardCopy(#[from] JmapContactCardCopyError),
+    ContactCardCopy(JmapContactCardCopyError),
     /// The `Calendar/get` coroutine failed.
-    #[error(transparent)]
-    CalendarGet(#[from] JmapCalendarGetError),
+    CalendarGet(JmapCalendarGetError),
     /// The `Calendar/set` coroutine failed.
-    #[error(transparent)]
-    CalendarSet(#[from] JmapCalendarSetError),
+    CalendarSet(JmapCalendarSetError),
     /// The `Calendar/changes` coroutine failed.
-    #[error(transparent)]
-    CalendarChanges(#[from] JmapCalendarChangesError),
+    CalendarChanges(JmapCalendarChangesError),
     /// The `CalendarEvent/get` coroutine failed.
-    #[error(transparent)]
-    CalendarEventGet(#[from] JmapCalendarEventGetError),
+    CalendarEventGet(JmapCalendarEventGetError),
     /// The `CalendarEvent/query` coroutine failed.
-    #[error(transparent)]
-    CalendarEventQuery(#[from] JmapCalendarEventQueryError),
+    CalendarEventQuery(JmapCalendarEventQueryError),
     /// The `CalendarEvent/changes` coroutine failed.
-    #[error(transparent)]
-    CalendarEventChanges(#[from] JmapCalendarEventChangesError),
+    CalendarEventChanges(JmapCalendarEventChangesError),
     /// The `CalendarEvent/set` coroutine failed.
-    #[error(transparent)]
-    CalendarEventSet(#[from] JmapCalendarEventSetError),
+    CalendarEventSet(JmapCalendarEventSetError),
     /// A method needing the session ran before [`JmapClient::session_get`].
-    #[error("JMAP client missing session; call `session_get` first")]
     MissingSession,
     /// The implementor's own transport failed.
     ///
@@ -258,8 +208,411 @@ pub enum JmapClientError {
     /// so they come back in its error; this variant is for failures
     /// outside any coroutine, such as a JNI upcall or a runtime-specific
     /// socket error.
-    #[error(transparent)]
     Transport(Box<dyn core::error::Error + Send + Sync>),
+}
+
+impl fmt::Display for JmapClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::Get(err) => fmt::Display::fmt(err, f),
+            Self::Set(err) => fmt::Display::fmt(err, f),
+            Self::Changes(err) => fmt::Display::fmt(err, f),
+            Self::Query(err) => fmt::Display::fmt(err, f),
+            Self::QueryChanges(err) => fmt::Display::fmt(err, f),
+            Self::SessionGet(err) => fmt::Display::fmt(err, f),
+            Self::BlobUpload(err) => fmt::Display::fmt(err, f),
+            Self::BlobDownload(err) => fmt::Display::fmt(err, f),
+            Self::EventSource(err) => fmt::Display::fmt(err, f),
+            Self::PushSubscriptionGet(err) => fmt::Display::fmt(err, f),
+            Self::PushSubscriptionSet(err) => fmt::Display::fmt(err, f),
+            Self::MailboxGet(err) => fmt::Display::fmt(err, f),
+            Self::MailboxQuery(err) => fmt::Display::fmt(err, f),
+            Self::MailboxSet(err) => fmt::Display::fmt(err, f),
+            Self::MailboxChanges(err) => fmt::Display::fmt(err, f),
+            Self::EmailGet(err) => fmt::Display::fmt(err, f),
+            Self::EmailQuery(err) => fmt::Display::fmt(err, f),
+            Self::EmailSet(err) => fmt::Display::fmt(err, f),
+            Self::EmailChanges(err) => fmt::Display::fmt(err, f),
+            Self::EmailCopy(err) => fmt::Display::fmt(err, f),
+            Self::EmailImport(err) => fmt::Display::fmt(err, f),
+            Self::EmailParse(err) => fmt::Display::fmt(err, f),
+            Self::ThreadGet(err) => fmt::Display::fmt(err, f),
+            Self::ThreadChanges(err) => fmt::Display::fmt(err, f),
+            Self::IdentityGet(err) => fmt::Display::fmt(err, f),
+            Self::IdentitySet(err) => fmt::Display::fmt(err, f),
+            Self::EmailSubmissionGet(err) => fmt::Display::fmt(err, f),
+            Self::EmailSubmissionQuery(err) => fmt::Display::fmt(err, f),
+            Self::EmailSubmissionSet(err) => fmt::Display::fmt(err, f),
+            Self::EmailSubmissionCancel(err) => fmt::Display::fmt(err, f),
+            Self::VacationResponseGet(err) => fmt::Display::fmt(err, f),
+            Self::VacationResponseSet(err) => fmt::Display::fmt(err, f),
+            Self::AddressBookGet(err) => fmt::Display::fmt(err, f),
+            Self::AddressBookSet(err) => fmt::Display::fmt(err, f),
+            Self::AddressBookChanges(err) => fmt::Display::fmt(err, f),
+            Self::ContactCardGet(err) => fmt::Display::fmt(err, f),
+            Self::ContactCardQuery(err) => fmt::Display::fmt(err, f),
+            Self::ContactCardSet(err) => fmt::Display::fmt(err, f),
+            Self::ContactCardChanges(err) => fmt::Display::fmt(err, f),
+            Self::ContactCardCopy(err) => fmt::Display::fmt(err, f),
+            Self::CalendarGet(err) => fmt::Display::fmt(err, f),
+            Self::CalendarSet(err) => fmt::Display::fmt(err, f),
+            Self::CalendarChanges(err) => fmt::Display::fmt(err, f),
+            Self::CalendarEventGet(err) => fmt::Display::fmt(err, f),
+            Self::CalendarEventQuery(err) => fmt::Display::fmt(err, f),
+            Self::CalendarEventChanges(err) => fmt::Display::fmt(err, f),
+            Self::CalendarEventSet(err) => fmt::Display::fmt(err, f),
+            Self::MissingSession => {
+                f.write_str("JMAP client missing session; call `session_get` first")
+            }
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for JmapClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => err.source(),
+            Self::Get(err) => err.source(),
+            Self::Set(err) => err.source(),
+            Self::Changes(err) => err.source(),
+            Self::Query(err) => err.source(),
+            Self::QueryChanges(err) => err.source(),
+            Self::SessionGet(err) => err.source(),
+            Self::BlobUpload(err) => err.source(),
+            Self::BlobDownload(err) => err.source(),
+            Self::EventSource(err) => err.source(),
+            Self::PushSubscriptionGet(err) => err.source(),
+            Self::PushSubscriptionSet(err) => err.source(),
+            Self::MailboxGet(err) => err.source(),
+            Self::MailboxQuery(err) => err.source(),
+            Self::MailboxSet(err) => err.source(),
+            Self::MailboxChanges(err) => err.source(),
+            Self::EmailGet(err) => err.source(),
+            Self::EmailQuery(err) => err.source(),
+            Self::EmailSet(err) => err.source(),
+            Self::EmailChanges(err) => err.source(),
+            Self::EmailCopy(err) => err.source(),
+            Self::EmailImport(err) => err.source(),
+            Self::EmailParse(err) => err.source(),
+            Self::ThreadGet(err) => err.source(),
+            Self::ThreadChanges(err) => err.source(),
+            Self::IdentityGet(err) => err.source(),
+            Self::IdentitySet(err) => err.source(),
+            Self::EmailSubmissionGet(err) => err.source(),
+            Self::EmailSubmissionQuery(err) => err.source(),
+            Self::EmailSubmissionSet(err) => err.source(),
+            Self::EmailSubmissionCancel(err) => err.source(),
+            Self::VacationResponseGet(err) => err.source(),
+            Self::VacationResponseSet(err) => err.source(),
+            Self::AddressBookGet(err) => err.source(),
+            Self::AddressBookSet(err) => err.source(),
+            Self::AddressBookChanges(err) => err.source(),
+            Self::ContactCardGet(err) => err.source(),
+            Self::ContactCardQuery(err) => err.source(),
+            Self::ContactCardSet(err) => err.source(),
+            Self::ContactCardChanges(err) => err.source(),
+            Self::ContactCardCopy(err) => err.source(),
+            Self::CalendarGet(err) => err.source(),
+            Self::CalendarSet(err) => err.source(),
+            Self::CalendarChanges(err) => err.source(),
+            Self::CalendarEventGet(err) => err.source(),
+            Self::CalendarEventQuery(err) => err.source(),
+            Self::CalendarEventChanges(err) => err.source(),
+            Self::CalendarEventSet(err) => err.source(),
+            Self::Transport(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSendError> for JmapClientError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapGetError> for JmapClientError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
+}
+
+impl From<JmapSetError> for JmapClientError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
+}
+
+impl From<JmapChangesError> for JmapClientError {
+    fn from(err: JmapChangesError) -> Self {
+        Self::Changes(err)
+    }
+}
+
+impl From<JmapQueryError> for JmapClientError {
+    fn from(err: JmapQueryError) -> Self {
+        Self::Query(err)
+    }
+}
+
+impl From<JmapQueryChangesError> for JmapClientError {
+    fn from(err: JmapQueryChangesError) -> Self {
+        Self::QueryChanges(err)
+    }
+}
+
+impl From<JmapSessionGetError> for JmapClientError {
+    fn from(err: JmapSessionGetError) -> Self {
+        Self::SessionGet(err)
+    }
+}
+
+impl From<JmapBlobUploadError> for JmapClientError {
+    fn from(err: JmapBlobUploadError) -> Self {
+        Self::BlobUpload(err)
+    }
+}
+
+impl From<JmapBlobDownloadError> for JmapClientError {
+    fn from(err: JmapBlobDownloadError) -> Self {
+        Self::BlobDownload(err)
+    }
+}
+
+impl From<JmapEventSourceError> for JmapClientError {
+    fn from(err: JmapEventSourceError) -> Self {
+        Self::EventSource(err)
+    }
+}
+
+impl From<JmapPushSubscriptionGetError> for JmapClientError {
+    fn from(err: JmapPushSubscriptionGetError) -> Self {
+        Self::PushSubscriptionGet(err)
+    }
+}
+
+impl From<JmapPushSubscriptionSetError> for JmapClientError {
+    fn from(err: JmapPushSubscriptionSetError) -> Self {
+        Self::PushSubscriptionSet(err)
+    }
+}
+
+impl From<JmapMailboxGetError> for JmapClientError {
+    fn from(err: JmapMailboxGetError) -> Self {
+        Self::MailboxGet(err)
+    }
+}
+
+impl From<JmapMailboxQueryError> for JmapClientError {
+    fn from(err: JmapMailboxQueryError) -> Self {
+        Self::MailboxQuery(err)
+    }
+}
+
+impl From<JmapMailboxSetError> for JmapClientError {
+    fn from(err: JmapMailboxSetError) -> Self {
+        Self::MailboxSet(err)
+    }
+}
+
+impl From<JmapMailboxChangesError> for JmapClientError {
+    fn from(err: JmapMailboxChangesError) -> Self {
+        Self::MailboxChanges(err)
+    }
+}
+
+impl From<JmapEmailGetError> for JmapClientError {
+    fn from(err: JmapEmailGetError) -> Self {
+        Self::EmailGet(err)
+    }
+}
+
+impl From<JmapEmailQueryError> for JmapClientError {
+    fn from(err: JmapEmailQueryError) -> Self {
+        Self::EmailQuery(err)
+    }
+}
+
+impl From<JmapEmailSetError> for JmapClientError {
+    fn from(err: JmapEmailSetError) -> Self {
+        Self::EmailSet(err)
+    }
+}
+
+impl From<JmapEmailChangesError> for JmapClientError {
+    fn from(err: JmapEmailChangesError) -> Self {
+        Self::EmailChanges(err)
+    }
+}
+
+impl From<JmapEmailCopyError> for JmapClientError {
+    fn from(err: JmapEmailCopyError) -> Self {
+        Self::EmailCopy(err)
+    }
+}
+
+impl From<JmapEmailImportError> for JmapClientError {
+    fn from(err: JmapEmailImportError) -> Self {
+        Self::EmailImport(err)
+    }
+}
+
+impl From<JmapEmailParseError> for JmapClientError {
+    fn from(err: JmapEmailParseError) -> Self {
+        Self::EmailParse(err)
+    }
+}
+
+impl From<JmapThreadGetError> for JmapClientError {
+    fn from(err: JmapThreadGetError) -> Self {
+        Self::ThreadGet(err)
+    }
+}
+
+impl From<JmapThreadChangesError> for JmapClientError {
+    fn from(err: JmapThreadChangesError) -> Self {
+        Self::ThreadChanges(err)
+    }
+}
+
+impl From<JmapIdentityGetError> for JmapClientError {
+    fn from(err: JmapIdentityGetError) -> Self {
+        Self::IdentityGet(err)
+    }
+}
+
+impl From<JmapIdentitySetError> for JmapClientError {
+    fn from(err: JmapIdentitySetError) -> Self {
+        Self::IdentitySet(err)
+    }
+}
+
+impl From<JmapEmailSubmissionGetError> for JmapClientError {
+    fn from(err: JmapEmailSubmissionGetError) -> Self {
+        Self::EmailSubmissionGet(err)
+    }
+}
+
+impl From<JmapEmailSubmissionQueryError> for JmapClientError {
+    fn from(err: JmapEmailSubmissionQueryError) -> Self {
+        Self::EmailSubmissionQuery(err)
+    }
+}
+
+impl From<JmapEmailSubmissionSetError> for JmapClientError {
+    fn from(err: JmapEmailSubmissionSetError) -> Self {
+        Self::EmailSubmissionSet(err)
+    }
+}
+
+impl From<JmapEmailSubmissionCancelError> for JmapClientError {
+    fn from(err: JmapEmailSubmissionCancelError) -> Self {
+        Self::EmailSubmissionCancel(err)
+    }
+}
+
+impl From<JmapVacationResponseGetError> for JmapClientError {
+    fn from(err: JmapVacationResponseGetError) -> Self {
+        Self::VacationResponseGet(err)
+    }
+}
+
+impl From<JmapVacationResponseSetError> for JmapClientError {
+    fn from(err: JmapVacationResponseSetError) -> Self {
+        Self::VacationResponseSet(err)
+    }
+}
+
+impl From<JmapAddressBookGetError> for JmapClientError {
+    fn from(err: JmapAddressBookGetError) -> Self {
+        Self::AddressBookGet(err)
+    }
+}
+
+impl From<JmapAddressBookSetError> for JmapClientError {
+    fn from(err: JmapAddressBookSetError) -> Self {
+        Self::AddressBookSet(err)
+    }
+}
+
+impl From<JmapAddressBookChangesError> for JmapClientError {
+    fn from(err: JmapAddressBookChangesError) -> Self {
+        Self::AddressBookChanges(err)
+    }
+}
+
+impl From<JmapContactCardGetError> for JmapClientError {
+    fn from(err: JmapContactCardGetError) -> Self {
+        Self::ContactCardGet(err)
+    }
+}
+
+impl From<JmapContactCardQueryError> for JmapClientError {
+    fn from(err: JmapContactCardQueryError) -> Self {
+        Self::ContactCardQuery(err)
+    }
+}
+
+impl From<JmapContactCardSetError> for JmapClientError {
+    fn from(err: JmapContactCardSetError) -> Self {
+        Self::ContactCardSet(err)
+    }
+}
+
+impl From<JmapContactCardChangesError> for JmapClientError {
+    fn from(err: JmapContactCardChangesError) -> Self {
+        Self::ContactCardChanges(err)
+    }
+}
+
+impl From<JmapContactCardCopyError> for JmapClientError {
+    fn from(err: JmapContactCardCopyError) -> Self {
+        Self::ContactCardCopy(err)
+    }
+}
+
+impl From<JmapCalendarGetError> for JmapClientError {
+    fn from(err: JmapCalendarGetError) -> Self {
+        Self::CalendarGet(err)
+    }
+}
+
+impl From<JmapCalendarSetError> for JmapClientError {
+    fn from(err: JmapCalendarSetError) -> Self {
+        Self::CalendarSet(err)
+    }
+}
+
+impl From<JmapCalendarChangesError> for JmapClientError {
+    fn from(err: JmapCalendarChangesError) -> Self {
+        Self::CalendarChanges(err)
+    }
+}
+
+impl From<JmapCalendarEventGetError> for JmapClientError {
+    fn from(err: JmapCalendarEventGetError) -> Self {
+        Self::CalendarEventGet(err)
+    }
+}
+
+impl From<JmapCalendarEventQueryError> for JmapClientError {
+    fn from(err: JmapCalendarEventQueryError) -> Self {
+        Self::CalendarEventQuery(err)
+    }
+}
+
+impl From<JmapCalendarEventChangesError> for JmapClientError {
+    fn from(err: JmapCalendarEventChangesError) -> Self {
+        Self::CalendarEventChanges(err)
+    }
+}
+
+impl From<JmapCalendarEventSetError> for JmapClientError {
+    fn from(err: JmapCalendarEventSetError) -> Self {
+        Self::CalendarEventSet(err)
+    }
 }
 
 impl JmapClientError {
@@ -356,6 +709,19 @@ macro_rules! jmap_client_methods {
         /// host answers it to decide, or leaves it to io-http's layer,
         /// which replies the proposal ([`Self::session_get`]). Any other
         /// method reads a 3xx as an unexpected redirect.
+        ///
+        /// A host may resend a safe request: io-http's layer, which
+        /// [`JmapClientStd`] runs, sends a GET (the session, a blob
+        /// download, the event source) once more on a new connection when
+        /// a reused one fails before any byte of the response. It never
+        /// sends a write again: every method call and every blob upload is
+        /// a POST, which, lost that way, is written once and fails with the
+        /// network error that lost it, which
+        /// [`JmapClientError::http_send_error`] finds. Its first attempt
+        /// may have landed, so read the state again before sending it
+        /// again: sent again, a landed `Email/set` creation files the
+        /// message twice, and a landed update guarded by `ifInState` reads
+        /// as a `stateMismatch`.
         ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
@@ -475,12 +841,12 @@ macro_rules! jmap_client_methods {
         /// a blocking call returns a value, and requiring `Send` there would
         /// exclude a client built on a thread-affine handle.
         ///
-        /// What [`JmapClient`] says of the profile, of the read deadline and
-        /// of redirects holds here: a host stamps the profile
-        /// ([`HttpYield::set_profile`]), bounds each read, and hands a 3xx
+        /// What [`JmapClient`] says of the profile, of the read deadline, of
+        /// redirects and of resends holds here: a host stamps the profile
+        /// ([`HttpYield::set_profile`]), bounds each read, hands a 3xx
         /// response back unchanged, never following it, answering
         /// [`HttpRedirectDecide`] to decide a redirect of the session
-        /// discovery.
+        /// discovery, and never sends a method call or an upload twice.
         ///
         /// [`run`]: Self::run
         /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
@@ -1425,5 +1791,74 @@ mod tests {
         opts.tls.rustls.alpn = vec!["h2".to_string()];
         let mut client = JmapClientStd::new(auth, opts);
         assert_eq!(client.http().layer().alpn, ["h2"]);
+    }
+
+    /// Each message of a chain says its own level once: none repeats the
+    /// message of the error its `source` returns (GUIDELINES crate-009).
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        use core::error::Error;
+
+        use alloc::string::ToString;
+
+        use crate::{
+            rfc8620::{
+                blob_download::JmapBlobDownloadError, blob_upload::JmapBlobUploadError,
+                error::JmapMethodError, event_source::JmapStateChangeParseError,
+                event_source::subscribe::JmapEventSourceError, get::JmapGetError,
+                send::JmapSendError, session::JmapSessionAccountError, set::JmapSetError,
+            },
+            rfc8621::{
+                email::set::JmapEmailSetError,
+                mailbox::{get::JmapMailboxGetError, query::JmapMailboxQueryError},
+                vacation_response::set::JmapVacationResponseSetError,
+            },
+        };
+
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let send = || JmapSendError::Send(lost());
+        let forbidden = || JmapMethodError::Forbidden { description: None };
+        let parse = || serde_json::from_str::<u8>("x").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(send()),
+            Box::new(JmapSendError::ParseResponse(parse())),
+            Box::new(JmapGetError::Send(send())),
+            Box::new(JmapGetError::Method(forbidden())),
+            Box::new(JmapSetError::Send(send())),
+            Box::new(JmapMailboxGetError::Get(JmapGetError::Send(send()))),
+            Box::new(JmapMailboxGetError::Account(JmapSessionAccountError(
+                "urn:ietf:params:jmap:mail".into(),
+            ))),
+            Box::new(JmapMailboxQueryError::Send(send())),
+            Box::new(JmapMailboxQueryError::QueryMethod(forbidden())),
+            Box::new(JmapEmailSetError::Set(JmapSetError::Method(forbidden()))),
+            Box::new(JmapVacationResponseSetError::Send(send())),
+            Box::new(JmapSessionGetError::Send(lost())),
+            Box::new(JmapSessionGetError::ParseSession(parse())),
+            Box::new(JmapEventSourceError::Send(lost())),
+            Box::new(JmapEventSourceError::DecodeFrame(
+                JmapStateChangeParseError::InvalidJson(parse()),
+            )),
+            Box::new(JmapBlobDownloadError::Send(lost())),
+            Box::new(JmapBlobUploadError::Send(lost())),
+            Box::new(JmapClientError::MailboxGet(JmapMailboxGetError::Get(
+                JmapGetError::Send(send()),
+            ))),
+        ];
+
+        for err in errors {
+            let mut cur: Option<&dyn Error> = Some(err.as_ref());
+            let mut chain = Vec::new();
+
+            while let Some(err) = cur {
+                chain.push(err.to_string());
+                cur = err.source();
+            }
+
+            for pair in chain.windows(2) {
+                assert!(!pair[0].contains(&pair[1]), "{chain:#?}");
+            }
+        }
     }
 }

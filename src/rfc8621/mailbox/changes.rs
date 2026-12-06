@@ -22,12 +22,13 @@
 //! println!("{} mailboxes created", out.created.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -39,14 +40,42 @@ use crate::{
 };
 
 /// Failure causes during a JMAP `Mailbox/changes` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapMailboxChangesError {
     /// The session names no account to address the call to.
-    #[error("JMAP Mailbox/changes failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The inner generic changes coroutine failed.
-    #[error("JMAP Mailbox/changes failed: {0}")]
-    Changes(#[from] JmapChangesError),
+    Changes(JmapChangesError),
+}
+
+impl fmt::Display for JmapMailboxChangesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Mailbox/changes failed"),
+            Self::Changes(..) => f.write_str("JMAP Mailbox/changes failed"),
+        }
+    }
+}
+
+impl Error for JmapMailboxChangesError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Changes(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapMailboxChangesError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapChangesError> for JmapMailboxChangesError {
+    fn from(err: JmapChangesError) -> Self {
+        Self::Changes(err)
+    }
 }
 
 /// Options for [`jmap_mailbox_changes`].

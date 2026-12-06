@@ -25,7 +25,7 @@
 //! println!("new state {}", out.new_state);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
@@ -33,7 +33,6 @@ use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -174,17 +173,46 @@ impl fmt::Display for JmapAddressBookSetItemError {
 }
 
 /// Failure causes during a JMAP `AddressBook/set` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapAddressBookSetError {
     /// The session names no account to address the call to.
-    #[error("JMAP AddressBook/set failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The method arguments could not be serialized.
-    #[error("JMAP AddressBook/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The inner generic set coroutine failed.
-    #[error("JMAP AddressBook/set failed: {0}")]
-    Set(#[from] JmapSetError),
+    Set(JmapSetError),
+}
+
+impl fmt::Display for JmapAddressBookSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP AddressBook/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP AddressBook/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP AddressBook/set failed"),
+        }
+    }
+}
+
+impl Error for JmapAddressBookSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapAddressBookSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapAddressBookSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
 }
 
 /// Arguments for an `AddressBook/set` request.

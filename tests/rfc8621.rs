@@ -278,7 +278,7 @@ fn mailbox_query_method_error() {
     match run_mailbox_query(ok(body)) {
         Err(err) => {
             assert!(
-                err.to_string().contains("unknownMethod"),
+                chain_text(&err).contains("unknownMethod"),
                 "expected unknownMethod error, got: {err}"
             );
         }
@@ -311,7 +311,7 @@ fn mailbox_query_http_error() {
     match run_mailbox_query(send(401, b"{}")) {
         Err(err) => {
             assert!(
-                err.to_string().contains("401"),
+                chain_text(&err).contains("401"),
                 "expected 401 error, got: {err}"
             );
         }
@@ -582,7 +582,7 @@ fn email_query_method_error() {
     match run_email_query(ok(body)) {
         Err(err) => {
             assert!(
-                err.to_string().contains("invalidArguments"),
+                chain_text(&err).contains("invalidArguments"),
                 "expected invalidArguments error, got: {err}"
             );
         }
@@ -1098,6 +1098,21 @@ fn identity_update_clears_a_nullable_property() {
         serde_json::to_value(patch).unwrap(),
         serde_json::json!({ "replyTo": null, "bcc": null })
     );
+}
+
+/// The messages of `err` and its sources, joined as an application prints
+/// the whole cause.
+fn chain_text(err: &(dyn Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut cur = err.source();
+
+    while let Some(err) = cur {
+        text.push_str(": ");
+        text.push_str(&err.to_string());
+        cur = err.source();
+    }
+
+    text
 }
 
 /// Whether `err` or one of its sources is `JmapSendError::HttpStatus` of

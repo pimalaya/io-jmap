@@ -25,13 +25,14 @@
 //! println!("{} emails", out.emails.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::Serialize;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -47,17 +48,46 @@ use crate::{
 };
 
 /// Failure causes during a JMAP `Email/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapEmailGetError {
     /// The session names no account to address the call to.
-    #[error("JMAP Email/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The method arguments could not be serialized.
-    #[error("JMAP Email/get failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The inner generic get coroutine failed.
-    #[error("JMAP Email/get failed: {0}")]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
+}
+
+impl fmt::Display for JmapEmailGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/get failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Email/get failed: serialize args"),
+            Self::Get(..) => f.write_str("JMAP Email/get failed"),
+        }
+    }
+}
+
+impl Error for JmapEmailGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapEmailGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
 }
 
 /// Options for [`jmap_email_get`].

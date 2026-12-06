@@ -118,7 +118,15 @@ So SHALL every method answering like a `Foo/set`: `jmap_email_submission_set`, `
 #### Scenario: Too many calls
 - GIVEN a request with more calls than the server takes
 - WHEN it answers 400 with `{"type": "urn:ietf:params:jmap:error:limit", "limit": "maxCallsInRequest", "detail": "Too many calls"}`
-- THEN the coroutine completes with `Request { status: 400, error: Limit { limit: "maxCallsInRequest", .. } }`, displayed `JMAP send failed: HTTP 400: JMAP limit (maxCallsInRequest): Too many calls`
+- THEN the coroutine completes with `Request { status: 400, error: Limit { limit: "maxCallsInRequest", .. } }`, displayed `JMAP send failed: HTTP 400`, its source displayed `JMAP limit (maxCallsInRequest): Too many calls`
+
+### Requirement: A session fetched over https names https URLs
+`jmap_session_get` SHALL refuse a session fetched over https (the last URL of the discovery, after its redirects) whose `apiUrl`, `downloadUrl`, `uploadUrl` or `eventSourceUrl` names a scheme other than `https`, failing with `InsecureUrl(url)`, shown through `HttpUrlLog`: every request to those URLs carries the credential, which would go in clear. Another origin stays legitimate (a server may serve its downloads from another host). A URL naming no scheme (an empty template) SHALL be left alone, never being requested. A session fetched over plain http, the caller's choice, SHALL be read as it is.
+
+#### Scenario: An API URL downgraded
+- GIVEN a session read from `https://api.example.com/.well-known/jmap` naming `http://api.example.com/jmap/` as its `apiUrl`
+- WHEN `jmap_session_get` reads it
+- THEN it fails with `InsecureUrl`, and no method call is sent
 
 ### Requirement: Method errors keep what the server named
 `JmapMethodError` SHALL read a method error type it does not model as `Other { type_name, description }`, displayed `JMAP <type>[: <description>]`, and SHALL keep the `arguments` a server names on `invalidArguments`, displayed `JMAP invalidArguments [<arguments>]`. A method response named `error` whose arguments are no error object SHALL read as `Other` with an empty `type_name` and the parse failure as `description`.

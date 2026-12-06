@@ -26,7 +26,7 @@
 //! println!("downloaded {} bytes", data.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
@@ -37,24 +37,48 @@ use io_http::{
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 use url::Url;
 
 use io_http::rfc3986::redact::HttpUrlLog;
 
 /// Failure causes during the JMAP blob-download flow.
-#[derive(Error)]
 pub enum JmapBlobDownloadError {
     /// The server answered with a non-2xx status.
-    #[error("JMAP blob-download failed: HTTP {0}")]
     HttpStatus(u16),
     /// The server answered with a redirect, to this URL.
-    #[error("JMAP blob-download failed: unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed, or the blob exceeded its bound
     /// (`BodyTooLarge`).
-    #[error("JMAP blob-download failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
+}
+
+impl fmt::Display for JmapBlobDownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => write!(f, "JMAP blob-download failed: HTTP {status}"),
+            Self::UnexpectedRedirect(url) => write!(
+                f,
+                "JMAP blob-download failed: unexpected redirect to {}",
+                HttpUrlLog(url.as_str())
+            ),
+            Self::Send(..) => f.write_str("JMAP blob-download failed"),
+        }
+    }
+}
+
+impl Error for JmapBlobDownloadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for JmapBlobDownloadError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl fmt::Debug for JmapBlobDownloadError {

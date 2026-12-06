@@ -20,7 +20,7 @@
 //! println!("{} calendars", out.calendars.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     string::{String, ToString},
@@ -32,7 +32,6 @@ use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Serialize, Serializer};
-use thiserror::Error;
 
 use crate::{
     calendars::{JMAP_CALENDARS_CAPABILITY, calendar::JmapCalendar},
@@ -105,14 +104,42 @@ impl Serialize for JmapCalendarProperty {
 }
 
 /// Failure causes during a JMAP `Calendar/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapCalendarGetError {
     /// The session names no account to address the call to.
-    #[error("JMAP Calendar/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The inner generic get coroutine failed.
-    #[error("JMAP Calendar/get failed: {0}")]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
+}
+
+impl fmt::Display for JmapCalendarGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Calendar/get failed"),
+            Self::Get(..) => f.write_str("JMAP Calendar/get failed"),
+        }
+    }
+}
+
+impl Error for JmapCalendarGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapCalendarGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
 }
 
 /// Options for [`jmap_calendar_get`].

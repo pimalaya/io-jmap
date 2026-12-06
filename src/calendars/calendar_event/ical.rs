@@ -9,13 +9,14 @@
 //!
 //! [`JmapCalendarEventPatch::diff`]: crate::calendars::calendar_event::set::JmapCalendarEventPatch::diff
 
+use core::{error::Error, fmt};
+
 use alloc::string::{String, ToString};
 use ical::{
     component::IcalComponent, ical::Ical, jscalendar::IcalJscalendarVersion, prop::IcalPropKind,
 };
 
 use serde_json::Value;
-use thiserror::Error;
 
 use crate::calendars::calendar_event::JmapCalendarEvent;
 
@@ -85,17 +86,28 @@ impl JmapCalendarEvent {
 }
 
 /// A calendar object that cannot become a CalendarEvent.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapCalendarEventIcalError {
     /// A component holds several `RRULE`s, JSCalendar 2.0 holding one.
     ///
     /// A second rule would ride the escape hatch, which Stalwart 0.16 drops.
-    #[error("A JMAP event holds one recurrence rule, not several")]
     RecurrenceRules,
     /// The object converts to no entry, or to several.
-    #[error("The calendar object is not one JMAP event")]
     NotOneEvent,
 }
+
+impl fmt::Display for JmapCalendarEventIcalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RecurrenceRules => {
+                f.write_str("A JMAP event holds one recurrence rule, not several")
+            }
+            Self::NotOneEvent => f.write_str("The calendar object is not one JMAP event"),
+        }
+    }
+}
+
+impl Error for JmapCalendarEventIcalError {}
 
 #[cfg(test)]
 mod tests {

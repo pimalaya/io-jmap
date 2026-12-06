@@ -55,6 +55,7 @@
 //! ```
 
 use core::{
+    error::Error,
     fmt,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -74,7 +75,6 @@ use io_http::{
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc8620::{
@@ -86,27 +86,63 @@ use crate::rfc8620::{
 pub const JMAP_DEFAULT_MAX_FRAME_LEN: usize = 64 * 1024;
 
 /// Failure causes during the JMAP event-source flow.
-#[derive(Error)]
 pub enum JmapEventSourceError {
     /// The server answered the subscription with a non-2xx status.
-    #[error("JMAP event-source failed: HTTP {0}")]
     HttpStatus(u16),
     /// The subscription URL built from the session could not be parsed.
-    #[error("JMAP event-source failed: invalid URL {}", HttpUrlLog(.0.as_str()))]
     InvalidUrl(String),
     /// The last event id holds a CR, LF or NUL (RFC 9110 §5.5).
-    #[error("JMAP event-source failed: invalid last event id")]
     InvalidLastEventId,
     /// The HTTP exchange failed, opening the stream or reading it.
-    #[error("JMAP event-source failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
     /// A line of an SSE frame, or the data of one, exceeds
     /// [`JmapEventSourceOptions::max_frame_len`].
-    #[error("JMAP event-source failed: frame exceeds {0} bytes")]
     FrameTooLarge(usize),
     /// An SSE frame could not be decoded as a StateChange.
-    #[error("JMAP event-source failed: {0}")]
-    DecodeFrame(#[from] JmapStateChangeParseError),
+    DecodeFrame(JmapStateChangeParseError),
+}
+
+impl fmt::Display for JmapEventSourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => write!(f, "JMAP event-source failed: HTTP {status}"),
+            Self::InvalidUrl(value) => write!(
+                f,
+                "JMAP event-source failed: invalid URL {}",
+                HttpUrlLog(value.as_str())
+            ),
+            Self::InvalidLastEventId => {
+                f.write_str("JMAP event-source failed: invalid last event id")
+            }
+            Self::Send(..) => f.write_str("JMAP event-source failed"),
+            Self::FrameTooLarge(n) => {
+                write!(f, "JMAP event-source failed: frame exceeds {n} bytes")
+            }
+            Self::DecodeFrame(..) => f.write_str("JMAP event-source failed"),
+        }
+    }
+}
+
+impl Error for JmapEventSourceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::DecodeFrame(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for JmapEventSourceError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapStateChangeParseError> for JmapEventSourceError {
+    fn from(err: JmapStateChangeParseError) -> Self {
+        Self::DecodeFrame(err)
+    }
 }
 
 impl fmt::Debug for JmapEventSourceError {

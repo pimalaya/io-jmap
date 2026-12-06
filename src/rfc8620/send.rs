@@ -29,7 +29,7 @@
 //! println!("{:?}", response.method_responses);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
@@ -43,7 +43,6 @@ use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use thiserror::Error;
 use url::Url;
 
 use crate::rfc8620::{
@@ -52,13 +51,10 @@ use crate::rfc8620::{
 };
 
 /// Failure causes during the JMAP send flow.
-#[derive(Error)]
 pub enum JmapSendError {
     /// The server answered with a non-2xx status.
-    #[error("JMAP send failed: HTTP {0}")]
     HttpStatus(u16),
     /// The server refused the request whole (RFC 8620 §3.6.1).
-    #[error("JMAP send failed: HTTP {status}: {error}")]
     Request {
         /// The HTTP status of the response.
         status: u16,
@@ -66,17 +62,48 @@ pub enum JmapSendError {
         error: JmapRequestError,
     },
     /// The server answered with a redirect, to this URL.
-    #[error("JMAP send failed: unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed.
-    #[error("JMAP send failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
     /// The request could not be serialized.
-    #[error("JMAP send failed: serialize request: {0}")]
-    SerializeRequest(#[source] serde_json::Error),
+    SerializeRequest(serde_json::Error),
     /// The method response could not be parsed.
-    #[error("JMAP send failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
+}
+
+impl fmt::Display for JmapSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => write!(f, "JMAP send failed: HTTP {status}"),
+            Self::Request { status, .. } => write!(f, "JMAP send failed: HTTP {status}"),
+            Self::UnexpectedRedirect(url) => write!(
+                f,
+                "JMAP send failed: unexpected redirect to {}",
+                HttpUrlLog(url.as_str())
+            ),
+            Self::Send(..) => f.write_str("JMAP send failed"),
+            Self::SerializeRequest(..) => f.write_str("JMAP send failed: serialize request"),
+            Self::ParseResponse(..) => f.write_str("JMAP send failed: parse response"),
+        }
+    }
+}
+
+impl Error for JmapSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Request { error, .. } => Some(error),
+            Self::Send(err) => Some(err),
+            Self::SerializeRequest(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for JmapSendError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl fmt::Debug for JmapSendError {
@@ -222,6 +249,8 @@ pub(crate) fn jmap_method_args(
 
 #[cfg(test)]
 mod tests {
+    use core::error::Error;
+
     use alloc::{string::ToString, vec};
 
     use io_http::{
@@ -308,9 +337,10 @@ mod tests {
                 error: JmapRequestError::Limit { limit, .. },
             } if limit == "maxCallsInRequest"
         ));
+        assert_eq!(err.to_string(), "JMAP send failed: HTTP 400");
         assert_eq!(
-            err.to_string(),
-            "JMAP send failed: HTTP 400: JMAP limit (maxCallsInRequest): Too many calls"
+            err.source().unwrap().to_string(),
+            "JMAP limit (maxCallsInRequest): Too many calls"
         );
     }
 

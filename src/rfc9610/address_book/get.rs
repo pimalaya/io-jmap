@@ -22,13 +22,14 @@
 //! println!("{} address books", out.address_books.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::Serialize;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -63,14 +64,42 @@ pub enum JmapAddressBookProperty {
 }
 
 /// Failure causes during a JMAP `AddressBook/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapAddressBookGetError {
     /// The session names no account to address the call to.
-    #[error("JMAP AddressBook/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The inner generic get coroutine failed.
-    #[error("JMAP AddressBook/get failed: {0}")]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
+}
+
+impl fmt::Display for JmapAddressBookGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP AddressBook/get failed"),
+            Self::Get(..) => f.write_str("JMAP AddressBook/get failed"),
+        }
+    }
+}
+
+impl Error for JmapAddressBookGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapAddressBookGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapAddressBookGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
 }
 
 /// Options for [`jmap_address_book_get`].

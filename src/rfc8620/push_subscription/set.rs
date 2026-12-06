@@ -34,7 +34,7 @@
 //! println!("created {} push subscriptions", out.created.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
@@ -43,7 +43,6 @@ use io_http::coroutine::HttpSend;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
-use thiserror::Error;
 
 use crate::rfc8620::{
     JMAP_CORE_CAPABILITY,
@@ -129,23 +128,60 @@ pub struct JmapPushSubscriptionKeys {
 }
 
 /// Failure causes during a JMAP `PushSubscription/set` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapPushSubscriptionSetError {
     /// The response carried no method response.
-    #[error("JMAP PushSubscription/set failed: missing response in method_responses")]
     MissingResponse,
     /// The inner send coroutine failed.
-    #[error("JMAP PushSubscription/set failed: {0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The method arguments could not be serialized.
-    #[error("JMAP PushSubscription/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The method response could not be parsed.
-    #[error("JMAP PushSubscription/set failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The server returned a method-level error.
-    #[error("JMAP PushSubscription/set failed: {0}")]
-    Method(#[from] JmapMethodError),
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapPushSubscriptionSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingResponse => f.write_str(
+                "JMAP PushSubscription/set failed: missing response in method_responses",
+            ),
+            Self::Send(..) => f.write_str("JMAP PushSubscription/set failed"),
+            Self::SerializeArgs(..) => {
+                f.write_str("JMAP PushSubscription/set failed: serialize args")
+            }
+            Self::ParseResponse(..) => {
+                f.write_str("JMAP PushSubscription/set failed: parse response")
+            }
+            Self::Method(..) => f.write_str("JMAP PushSubscription/set failed"),
+        }
+    }
+}
+
+impl Error for JmapPushSubscriptionSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSendError> for JmapPushSubscriptionSetError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapPushSubscriptionSetError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
 }
 
 /// Arguments for a `PushSubscription/set` request.

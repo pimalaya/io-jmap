@@ -7,6 +7,8 @@
 //! counterpart riding the vCardProps and JSPROP escape hatches. FN maps from
 //! `name.full` alone, never composed from the name components.
 
+use core::{error::Error, fmt};
+
 #[cfg(feature = "client")]
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -14,7 +16,6 @@ use alloc::string::{String, ToString};
 #[cfg(feature = "client")]
 use serde_json::Map;
 use serde_json::Value;
-use thiserror::Error;
 use vcard::{
     tree::{cst::VcardCst, error::VcardParseError},
     vcard::Vcard,
@@ -79,14 +80,30 @@ impl JmapContactCard {
 }
 
 /// A vCard that cannot become a ContactCard.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapContactCardVcardError {
     /// The vCard does not parse.
-    #[error("Invalid vCard: {0}")]
-    Parse(#[source] VcardParseError),
+    Parse(VcardParseError),
     /// The conversion produced no JSContact Card object.
-    #[error("JSContact conversion did not produce a card object")]
     NotCard,
+}
+
+impl fmt::Display for JmapContactCardVcardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(..) => f.write_str("Invalid vCard"),
+            Self::NotCard => f.write_str("JSContact conversion did not produce a card object"),
+        }
+    }
+}
+
+impl Error for JmapContactCardVcardError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Parse(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 /// The top-level members of `card` differing from `base`, and a null for
@@ -113,6 +130,8 @@ fn diff(card: Map<String, Value>, base: &Map<String, Value>) -> BTreeMap<String,
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "client")]
+    use core::error::Error;
+
     use alloc::string::ToString;
 
     #[cfg(feature = "client")]
@@ -172,10 +191,12 @@ mod tests {
     #[test]
     fn invalid_vcard_is_refused() {
         let err = JmapContactCard::from_vcard("not a vcard").unwrap_err();
-        assert!(err.to_string().starts_with("Invalid vCard: "), "{err}");
+        assert_eq!(err.to_string(), "Invalid vCard");
+        assert!(err.source().is_some(), "{err:?}");
 
         let err = JmapContactCard::update_from_vcard(VCARD, Some("")).unwrap_err();
-        assert!(err.to_string().starts_with("Invalid vCard: "), "{err}");
+        assert_eq!(err.to_string(), "Invalid vCard");
+        assert!(err.source().is_some(), "{err:?}");
     }
 
     #[cfg(feature = "client")]

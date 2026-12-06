@@ -33,7 +33,7 @@
 //! println!("{} imported", out.created.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
@@ -42,7 +42,6 @@ use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -168,26 +167,66 @@ impl fmt::Display for JmapEmailImportItemError {
 }
 
 /// Failure causes during a JMAP `Email/import` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapEmailImportError {
     /// The session names no account to address the call to.
-    #[error("JMAP Email/import failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The response carried no method response.
-    #[error("JMAP Email/import failed: missing response in method_responses")]
     MissingResponse,
     /// The inner send coroutine failed.
-    #[error("JMAP Email/import failed: {0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The method arguments could not be serialized.
-    #[error("JMAP Email/import failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The method response could not be parsed.
-    #[error("JMAP Email/import failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The server returned a method-level error.
-    #[error("JMAP Email/import failed: {0}")]
-    Method(#[from] JmapMethodError),
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapEmailImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/import failed"),
+            Self::MissingResponse => {
+                f.write_str("JMAP Email/import failed: missing response in method_responses")
+            }
+            Self::Send(..) => f.write_str("JMAP Email/import failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Email/import failed: serialize args"),
+            Self::ParseResponse(..) => f.write_str("JMAP Email/import failed: parse response"),
+            Self::Method(..) => f.write_str("JMAP Email/import failed"),
+        }
+    }
+}
+
+impl Error for JmapEmailImportError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailImportError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapEmailImportError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapEmailImportError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
 }
 
 jmap_call_error!(JmapEmailImportError);

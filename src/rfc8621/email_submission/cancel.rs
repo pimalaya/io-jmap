@@ -18,6 +18,8 @@
 //! println!("{} submissions canceled", out.updated.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
@@ -25,7 +27,6 @@ use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use thiserror::Error;
 
 use crate::{
     rfc8620::{
@@ -56,26 +57,70 @@ pub struct JmapEmailSubmissionUpdate {
 }
 
 /// Failure causes during a JMAP `EmailSubmission/set` cancel flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapEmailSubmissionCancelError {
     /// The session names no account to address the call to.
-    #[error("JMAP EmailSubmission/set (cancel) failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The response carried no method response.
-    #[error("JMAP EmailSubmission/set (cancel) failed: missing response in method_responses")]
     MissingResponse,
     /// The inner send coroutine failed.
-    #[error("JMAP EmailSubmission/set (cancel) failed: {0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The method arguments could not be serialized.
-    #[error("JMAP EmailSubmission/set (cancel) failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The method response could not be parsed.
-    #[error("JMAP EmailSubmission/set (cancel) failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The server returned a method-level error.
-    #[error("JMAP EmailSubmission/set (cancel) failed: {0}")]
-    Method(#[from] JmapMethodError),
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapEmailSubmissionCancelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP EmailSubmission/set (cancel) failed"),
+            Self::MissingResponse => f.write_str(
+                "JMAP EmailSubmission/set (cancel) failed: missing response in method_responses",
+            ),
+            Self::Send(..) => f.write_str("JMAP EmailSubmission/set (cancel) failed"),
+            Self::SerializeArgs(..) => {
+                f.write_str("JMAP EmailSubmission/set (cancel) failed: serialize args")
+            }
+            Self::ParseResponse(..) => {
+                f.write_str("JMAP EmailSubmission/set (cancel) failed: parse response")
+            }
+            Self::Method(..) => f.write_str("JMAP EmailSubmission/set (cancel) failed"),
+        }
+    }
+}
+
+impl Error for JmapEmailSubmissionCancelError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailSubmissionCancelError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapEmailSubmissionCancelError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapEmailSubmissionCancelError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
 }
 
 jmap_call_error!(JmapEmailSubmissionCancelError);

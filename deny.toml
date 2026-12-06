@@ -2,6 +2,7 @@
 allow-git = [
   "https://github.com/pimalaya/io-free",
   "https://github.com/pimalaya/io-http",
+  "https://github.com/pimalaya/io-proxy",
   "https://github.com/pimalaya/stream",
 ]
 unknown-git = "deny"

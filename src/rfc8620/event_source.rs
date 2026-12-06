@@ -5,13 +5,14 @@
 //!
 //! [url]: crate::rfc8620::session::JmapSession::event_source_url
 
+use core::{error::Error, fmt};
+
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
 };
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 #[cfg(feature = "client")]
 pub mod subscribe;
@@ -60,14 +61,36 @@ impl JmapStateChange {
 }
 
 /// Failure causes from [`JmapStateChange::parse`].
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapStateChangeParseError {
     /// The payload is not valid JSON.
-    #[error("Invalid StateChange JSON: {0}")]
-    InvalidJson(#[from] serde_json::Error),
+    InvalidJson(serde_json::Error),
     /// The payload's `@type` tag is not `StateChange`.
-    #[error("Expected @type StateChange, got {0}")]
     UnexpectedType(String),
+}
+
+impl fmt::Display for JmapStateChangeParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJson(..) => f.write_str("Invalid StateChange JSON"),
+            Self::UnexpectedType(value) => write!(f, "Expected @type StateChange, got {value}"),
+        }
+    }
+}
+
+impl Error for JmapStateChangeParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidJson(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for JmapStateChangeParseError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::InvalidJson(err)
+    }
 }
 
 /// JMAP EventSource `closeafter` query value (RFC 8620 §7.3): when the server
