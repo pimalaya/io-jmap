@@ -45,7 +45,7 @@
 use core::time::Duration;
 use core::{error::Error, fmt, future::Future};
 
-use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 use io_free::io::Io;
 #[cfg(feature = "std")]
@@ -659,8 +659,9 @@ where
 ///
 /// The invocation opens with `|session, auth|`, the names its coroutine
 /// expressions give the session and the credential: each generated body
-/// clones them out of the client first (see [`JmapClient::context`]), so
-/// that the coroutine borrows nothing of the client `run` takes mutably.
+/// takes them out of the client first (see [`JmapClient::context`]), the
+/// session shared and the credential copied, so that the coroutine
+/// borrows nothing of the client `run` takes mutably.
 /// A body may open with statements in `@{ .. }`, run before.
 macro_rules! jmap_client_methods {
     (
@@ -738,11 +739,12 @@ macro_rules! jmap_client_methods {
                 F: Future<Output = Result<T, E>>,
                 JmapClientError: From<E>;
 
-            /// The session the methods address, once read.
-            fn session(&self) -> Option<&JmapSession>;
+            /// The session the methods address, once read, shared with
+            /// the coroutine of each method.
+            fn session(&self) -> Option<&Arc<JmapSession>>;
 
             /// Keeps the session [`Self::session_get`] read.
-            fn set_session(&mut self, session: JmapSession);
+            fn set_session(&mut self, session: Arc<JmapSession>);
 
             /// The `Authorization` header value every request carries.
             fn http_auth(&self) -> &SecretString;
@@ -754,11 +756,11 @@ macro_rules! jmap_client_methods {
                 HTTP_DEFAULT_MAX_BODY_LEN
             }
 
-            /// A copy of the session and of the credential, for a coroutine
-            /// to borrow while [`Self::run`] borrows the client.
-            fn context(&self) -> Result<(JmapSession, SecretString), JmapClientError> {
+            /// The session, shared, and a copy of the credential, for a
+            /// coroutine to borrow while [`Self::run`] borrows the client.
+            fn context(&self) -> Result<(Arc<JmapSession>, SecretString), JmapClientError> {
                 let session = self.session().ok_or(JmapClientError::MissingSession)?;
-                Ok((session.clone(), self.http_auth().clone()))
+                Ok((Arc::clone(session), self.http_auth().clone()))
             }
 
             /// Runs [`jmap_session_get`] and keeps the discovered session.
@@ -772,8 +774,10 @@ macro_rules! jmap_client_methods {
             fn session_get(&mut self, url: &Url) -> Result<&JmapSession, JmapClientError> {
                 let auth = self.http_auth().clone();
                 let session = self.run(jmap_session_get(IO, &auth, url))?;
-                self.set_session(session);
-                self.session().ok_or(JmapClientError::MissingSession)
+                self.set_session(Arc::new(session));
+
+                let session = self.session().map(Arc::as_ref);
+                session.ok_or(JmapClientError::MissingSession)
             }
 
             /// Uploads a blob to `upload_url` (RFC 8620 §6.1). The caller
@@ -820,7 +824,7 @@ macro_rules! jmap_client_methods {
                     $($($prep)*)?
                     let (session, auth) = self.context()?;
                     self.run(async move {
-                        let $s = &session;
+                        let $s: &JmapSession = &session;
                         let $a = &auth;
                         $coroutine.await
                     })
@@ -864,11 +868,12 @@ macro_rules! jmap_client_methods {
                 E: Send,
                 JmapClientError: From<E>;
 
-            /// The session the methods address, once read.
-            fn session(&self) -> Option<&JmapSession>;
+            /// The session the methods address, once read, shared with
+            /// the coroutine of each method.
+            fn session(&self) -> Option<&Arc<JmapSession>>;
 
             /// Keeps the session [`Self::session_get`] read.
-            fn set_session(&mut self, session: JmapSession);
+            fn set_session(&mut self, session: Arc<JmapSession>);
 
             /// The `Authorization` header value every request carries.
             fn http_auth(&self) -> &SecretString;
@@ -880,11 +885,11 @@ macro_rules! jmap_client_methods {
                 HTTP_DEFAULT_MAX_BODY_LEN
             }
 
-            /// A copy of the session and of the credential, for a coroutine
-            /// to borrow while [`Self::run`] borrows the client.
-            fn context(&self) -> Result<(JmapSession, SecretString), JmapClientError> {
+            /// The session, shared, and a copy of the credential, for a
+            /// coroutine to borrow while [`Self::run`] borrows the client.
+            fn context(&self) -> Result<(Arc<JmapSession>, SecretString), JmapClientError> {
                 let session = self.session().ok_or(JmapClientError::MissingSession)?;
-                Ok((session.clone(), self.http_auth().clone()))
+                Ok((Arc::clone(session), self.http_auth().clone()))
             }
 
             /// Runs [`jmap_session_get`] and keeps the discovered session.
@@ -896,8 +901,10 @@ macro_rules! jmap_client_methods {
 
                 async move {
                     let session = self.run(jmap_session_get(IO, &auth, url)).await?;
-                    self.set_session(session);
-                    self.session().ok_or(JmapClientError::MissingSession)
+                    self.set_session(Arc::new(session));
+
+                    let session = self.session().map(Arc::as_ref);
+                    session.ok_or(JmapClientError::MissingSession)
                 }
             }
 
@@ -961,7 +968,7 @@ macro_rules! jmap_client_methods {
                     async move {
                         let (session, auth) = context?;
                         let coroutine = async move {
-                            let $s = &session;
+                            let $s: &JmapSession = &session;
                             let $a = &auth;
                             $coroutine.await
                         };
@@ -1298,8 +1305,9 @@ pub struct JmapClientStd {
     http: HttpClientStd,
     /// The `Authorization` header value every request carries.
     pub http_auth: SecretString,
-    /// The session read by [`JmapClient::session_get`], if any.
-    pub session: Option<JmapSession>,
+    /// The session read by [`JmapClient::session_get`], if any, shared
+    /// with the coroutine of each method.
+    pub session: Option<Arc<JmapSession>>,
     /// Maximum size in bytes of a blob read by
     /// [`JmapClient::blob_download`]. Defaults to
     /// [`HTTP_DEFAULT_MAX_BODY_LEN`].
@@ -1325,11 +1333,11 @@ impl JmapClient for JmapClientStd {
         }
     }
 
-    fn session(&self) -> Option<&JmapSession> {
+    fn session(&self) -> Option<&Arc<JmapSession>> {
         self.session.as_ref()
     }
 
-    fn set_session(&mut self, session: JmapSession) {
+    fn set_session(&mut self, session: Arc<JmapSession>) {
         self.session = Some(session);
     }
 
@@ -1395,7 +1403,7 @@ impl JmapClientStd {
     /// skipping [`JmapClient::session_get`].
     pub fn from_parts(
         http_auth: SecretString,
-        session: JmapSession,
+        session: Arc<JmapSession>,
         opts: JmapClientStdConnectOptions,
     ) -> Self {
         let mut client = Self::new(http_auth, opts);
@@ -1470,7 +1478,7 @@ impl fmt::Debug for JmapClientStd {
 mod tests {
     use core::{future::Future, mem};
 
-    use alloc::{borrow::ToOwned, boxed::Box, string::String, vec, vec::Vec};
+    use alloc::{borrow::ToOwned, boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 
     use io_free::net::NetError;
     use io_http::{
@@ -1496,7 +1504,10 @@ mod tests {
     struct Scripted {
         replies: Vec<HttpOutput<'static>>,
         lines: Vec<String>,
-        session: Option<JmapSession>,
+        session: Option<Arc<JmapSession>>,
+        /// How many hold the session as each run starts, the client
+        /// included.
+        holders: Vec<usize>,
         http_auth: SecretString,
     }
 
@@ -1506,6 +1517,9 @@ mod tests {
             F: Future<Output = Result<T, E>>,
             JmapClientError: From<E>,
         {
+            let holders = self.session.as_ref().map(Arc::strong_count);
+            self.holders.extend(holders);
+
             let run = script(coroutine, mem::take(&mut self.replies));
 
             for request in run.requests() {
@@ -1516,11 +1530,11 @@ mod tests {
             Ok(run.output?)
         }
 
-        fn session(&self) -> Option<&JmapSession> {
+        fn session(&self) -> Option<&Arc<JmapSession>> {
             self.session.as_ref()
         }
 
-        fn set_session(&mut self, session: JmapSession) {
+        fn set_session(&mut self, session: Arc<JmapSession>) {
             self.session = Some(session);
         }
 
@@ -1538,6 +1552,7 @@ mod tests {
             replies,
             lines: Vec::new(),
             session: None,
+            holders: Vec::new(),
             http_auth: SecretString::from("Bearer t"),
         };
         let url: Url = "https://mail.example.com".parse().unwrap();
@@ -1634,11 +1649,11 @@ mod tests {
             Err(JmapClientError::MissingSession)
         }
 
-        fn session(&self) -> Option<&JmapSession> {
+        fn session(&self) -> Option<&Arc<JmapSession>> {
             None
         }
 
-        fn set_session(&mut self, _session: JmapSession) {}
+        fn set_session(&mut self, _session: Arc<JmapSession>) {}
 
         fn http_auth(&self) -> &SecretString {
             &self.http_auth
@@ -1669,6 +1684,7 @@ mod tests {
             replies: Vec::new(),
             lines: Vec::new(),
             session: None,
+            holders: Vec::new(),
             http_auth: SecretString::from("Bearer t"),
         };
 
@@ -1696,9 +1712,29 @@ mod tests {
         Scripted {
             replies,
             lines: Vec::new(),
-            session: Some(serde_json::from_value(session).unwrap()),
+            session: Some(Arc::new(serde_json::from_value(session).unwrap())),
+            holders: Vec::new(),
             http_auth: SecretString::from("Bearer t"),
         }
+    }
+
+    /// A method hands its coroutine the session the client holds, not a
+    /// copy of it: each run starts with the coroutine holding it beside
+    /// the client, which keeps the one allocation.
+    #[test]
+    fn a_method_shares_the_session_with_its_coroutine() {
+        let mut client = with_session(vec![send(403, b"")]);
+        let session = client.session.as_ref().map(Arc::as_ptr);
+
+        client.mailbox_get(Default::default()).unwrap_err();
+        client.replies = vec![send(403, b"")];
+        client
+            .email_get(Vec::new(), Default::default())
+            .unwrap_err();
+
+        assert_eq!(client.holders, [2, 2]);
+        assert_eq!(client.session.as_ref().map(Arc::as_ptr), session);
+        assert_eq!(client.session.as_ref().map(Arc::strong_count), Some(1));
     }
 
     /// The same network failure reads the same whatever the method, and a

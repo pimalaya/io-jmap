@@ -21,6 +21,14 @@ How a caller runs the methods without writing a host: the `JmapClient` and `Jmap
 - WHEN io-http's layer refuses it before opening any connection
 - THEN the error converted to `JmapClientError` gives `None` from `http_send_error`
 
+### Requirement: A method shares the session with its coroutine
+The `session` accessor of `JmapClient` and `JmapClientAsync` SHALL give the session as an `Arc<JmapSession>` and `set_session` SHALL take one, `session_get` wrapping the session it read. A method needing the session SHALL hand its coroutine a clone of that `Arc` (`context`) and never a copy of the session, whose capability and account maps are JSON trees: `run` borrowing the client mutably, a coroutine cannot borrow the client's own. The coroutines SHALL keep taking `&JmapSession`. `JmapClientStd` SHALL hold its `session` as an `Option<Arc<JmapSession>>`, and `JmapClientStd::from_parts` SHALL take an `Arc<JmapSession>`. The credential is copied on each call.
+
+#### Scenario: Two calls on one client
+- GIVEN a client holding a session
+- WHEN `mailbox_get` then `email_get` run
+- THEN each run starts with the session held twice, by the client and by the coroutine, and the client holds the same allocation after both
+
 ### Requirement: The std client keeps one connection per origin
 `JmapClientStd` SHALL answer the requests of `Http` with io-http's `HttpClientStd`, its `HttpLayer` keeping one connection per origin over pimalaya-stream's `NetHost`, a read waiting `read_timeout` (60 s by default), so that an upload or download URL on another host than the API needs no second client. `JmapClientStd::connect` SHALL build the client and read the session; its options keep the name `JmapClientStdConnectOptions`, where the family's other HTTP crates name theirs `XClientStdOptions`, because they are what `connect` takes, as the connect options of the socket crates. `JmapClientStd` SHALL keep a watch on every source its `event_source_open` gave, and close the stream of one dropped before its end when its next request runs; a source opened through `run` has no watch, and keeps its connection until closed or the client is dropped. The crate SHALL pick no TLS provider.
 
