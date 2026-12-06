@@ -1,168 +1,107 @@
-//! I/O-free streaming coroutine that subscribes to a JMAP Event Source channel
-//! (RFC 8620 §7.3) and yields one [`JmapStateChange`] per push frame.
+//! The JMAP Event Source push channel (RFC 8620 §7.3), read one
+//! [`JmapStateChange`] at a time.
 //!
-//! Composes [`Http11HeadersRead`] + [`Http11ChunksReadStream`] +
-//! [`SseFrameParser`] + [`JmapStateChange::parse`] into one state machine.
+//! [`jmap_event_source_open`] sends the subscription and keeps its response
+//! body open as a stream ([`HttpStreamOpen`], unbounded);
+//! [`jmap_event_source_next`] reads the pieces of the body
+//! ([`HttpStreamRead`]) into io-http's [`SseFrameParser`] until the next
+//! StateChange or ping, `None` once the server ended the stream;
+//! [`jmap_event_source_close`] ends it early ([`HttpStreamClose`]).
+//!
+//! [`HttpStreamRead`]: io_http::coroutine::HttpStreamRead
+//!
+//! The caller decides when to stop: each ping hands control back, at the
+//! pace the subscription asked, and between two events it closes the
+//! stream. A host wanting to stop a read in flight interrupts it, the read
+//! failing with `Send(Net(Interrupted))`, the stream then gone.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//!     sync::{Arc, atomic::AtomicBool},
-//! };
+//! use std::sync::atomic::{AtomicBool, Ordering};
 //!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState},
-//!     rfc8620::{
-//!         session::JmapSession,
-//!         event_source::{
-//!             JmapCloseAfter,
-//!             subscribe::{
-//!                 JmapEventSource, JmapEventSourceOptions,
-//!                 JmapEventSourceYield,
-//!             },
-//!         },
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8620::event_source::{
+//!         JmapCloseAfter,
+//!         subscribe::{JmapEventSourceEvent, JmapEventSourceOptions},
 //!     },
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! static STOP: AtomicBool = AtomicBool::new(false);
 //!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "https://api.example.com/jmap/eventsource/",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let shutdown = Arc::new(AtomicBool::new(false));
-//! let mut coroutine = JmapEventSource::new(
-//!     &session,
-//!     &auth,
-//!     &["Email"],
-//!     30,
-//!     JmapCloseAfter::State,
-//!     shutdown,
-//!     JmapEventSourceOptions::default(),
-//! )
-//! .unwrap();
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! let opts = JmapEventSourceOptions::default();
+//! let mut source = client
+//!     .event_source_open(&["Email"], 30, JmapCloseAfter::No, opts)
+//!     .unwrap();
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapEventSourceYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapEventSourceYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Yielded(JmapEventSourceYield::Frame {
-//!             change,
-//!             ..
-//!         }) => {
-//!             println!("{change:?}");
-//!         }
-//!         JmapCoroutineState::Complete(Ok(())) => break,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! while let Some(event) = client.event_source_next(&mut source).unwrap() {
+//!     if let JmapEventSourceEvent::Change(frame) = event {
+//!         println!("{:?}", frame.change);
+//!     }
+//!
+//!     if STOP.load(Ordering::Relaxed) {
+//!         break;
 //!     }
 //! }
+//!
+//! client.event_source_close(source).unwrap();
 //! ```
 
 use core::{
-    mem,
+    fmt,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc};
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc9110::{
-        headers::HTTP_TRANSFER_ENCODING,
-        request::{HttpRequest, HttpRequestError},
+    coroutine::{
+        HttpSendError, HttpSendParams, HttpStream, HttpStreamClose, HttpStreamIo, HttpStreamOpen,
+        http_stream_close, http_stream_open, http_stream_read,
     },
-    rfc9112::{
-        chunk_stream::{
-            Http11ChunksReadStream, Http11ChunksReadStreamError, Http11ChunksReadStreamYield,
-        },
-        read_headers::{Http11HeadersRead, Http11HeadersReadError, Http11HeadersReadOutput},
-    },
-    sse::frame::{SseFrameParser, SseFrameParserError, SseFrameParserYield},
+    rfc9110::request::HttpRequest,
+    rfc9112::{chunk::Http11ChunksReadError, send::Http11SendError},
+    sse::frame::{SseFrameParser, SseFrameParserError},
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc8620::{
-        event_source::{JmapCloseAfter, JmapStateChange, JmapStateChangeParseError},
-        session::JmapSession,
-    },
+use crate::rfc8620::{
+    JmapUrlLog,
+    event_source::{JmapCloseAfter, JmapStateChange, JmapStateChangeParseError},
+    session::JmapSession,
 };
 
-/// Default value of [`JmapEventSource::max_frame_len`]: 64 KiB.
+/// Default value of [`JmapEventSourceOptions::max_frame_len`]: 64 KiB.
 pub const JMAP_DEFAULT_MAX_FRAME_LEN: usize = 64 * 1024;
 
-/// Default value of [`JmapEventSource::max_chunk_len`]: 1 MiB.
-pub const JMAP_DEFAULT_MAX_CHUNK_LEN: usize = 1024 * 1024;
-
-/// Per-step yield for [`JmapEventSource`].
-#[derive(Debug)]
-pub enum JmapEventSourceYield {
-    /// One decoded push notification, from a frame naming the `state` event
-    /// or none. A frame with no data surfaces as the default
-    /// [`JmapStateChange`] with an empty `changed` map: keep-alive.
-    Frame {
-        /// The decoded StateChange.
-        change: JmapStateChange,
-        /// The last event id the server set, to hand back as
-        /// [`JmapEventSourceOptions::last_event_id`] when reconnecting.
-        id: Option<String>,
-    },
-    /// The caller reads more bytes and feeds them back on the next resume.
-    WantsRead,
-    /// The caller writes these bytes; the next resume typically takes `None`.
-    WantsWrite(Vec<u8>),
-}
-
 /// Failure causes during the JMAP event-source flow.
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum JmapEventSourceError {
     /// The server answered the subscription with a non-2xx status.
     #[error("JMAP event-source failed: HTTP {0}")]
     HttpStatus(u16),
-    /// The streaming response did not use chunked transfer coding.
-    #[error("JMAP event-source failed: response must be Transfer-Encoding: chunked")]
-    NotChunked,
     /// The subscription URL built from the session could not be parsed.
-    #[error("JMAP event-source failed: invalid URL {0}")]
+    #[error("JMAP event-source failed: invalid URL {}", JmapUrlLog(.0.as_str()))]
     InvalidUrl(String),
     /// The last event id holds a CR, LF or NUL (RFC 9110 §5.5).
     #[error("JMAP event-source failed: invalid last event id")]
     InvalidLastEventId,
-    /// The request head could not be written.
+    /// The HTTP exchange failed, opening the stream or reading it.
     #[error("JMAP event-source failed: {0}")]
-    InvalidRequest(#[from] HttpRequestError),
-    /// The response head could not be read.
-    #[error("JMAP event-source failed: {0}")]
-    ReadHeaders(#[from] Http11HeadersReadError),
-    /// The chunked-body decoder failed.
-    #[error("JMAP event-source failed: {0}")]
-    ReadChunks(#[from] Http11ChunksReadStreamError),
+    Send(#[from] HttpSendError),
     /// A line of an SSE frame, or the data of one, exceeds
-    /// [`JmapEventSource::max_frame_len`].
+    /// [`JmapEventSourceOptions::max_frame_len`].
     #[error("JMAP event-source failed: frame exceeds {0} bytes")]
     FrameTooLarge(usize),
     /// An SSE frame could not be decoded as a StateChange.
@@ -170,32 +109,86 @@ pub enum JmapEventSourceError {
     DecodeFrame(#[from] JmapStateChangeParseError),
 }
 
-/// Options for [`JmapEventSource::new`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+impl fmt::Debug for JmapEventSourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => f.debug_tuple("HttpStatus").field(status).finish(),
+            Self::InvalidUrl(url) => f
+                .debug_tuple("InvalidUrl")
+                .field(&JmapUrlLog(url.as_str()))
+                .finish(),
+            Self::InvalidLastEventId => f.write_str("InvalidLastEventId"),
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+            Self::FrameTooLarge(len) => f.debug_tuple("FrameTooLarge").field(len).finish(),
+            Self::DecodeFrame(err) => f.debug_tuple("DecodeFrame").field(err).finish(),
+        }
+    }
+}
+
+/// Options for [`jmap_event_source_open`].
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JmapEventSourceOptions {
     /// The id of the last event seen on a previous connection, sent as
     /// `Last-Event-ID` for the server to push what changed since.
     pub last_event_id: Option<String>,
-}
-
-/// I/O-free streaming coroutine for the JMAP `EventSource` push channel.
-///
-/// Cooperative shutdown: the coroutine polls the shared [`AtomicBool`] at the
-/// top of each [`Self::resume`] and terminates with `Complete(Ok(()))` when
-/// set. The caller's resume loop must honour the flag too to interrupt a
-/// blocking socket read in flight.
-pub struct JmapEventSource {
     /// Maximum size in bytes of one line of an SSE frame, and of the data
     /// of one frame, past which the stream fails with
     /// [`JmapEventSourceError::FrameTooLarge`]. Defaults to
     /// [`JMAP_DEFAULT_MAX_FRAME_LEN`].
     pub max_frame_len: usize,
-    /// Maximum size in bytes of one chunk, however many frames it holds,
-    /// past which the stream fails with a `ChunkTooLarge`. Defaults to
-    /// [`JMAP_DEFAULT_MAX_CHUNK_LEN`].
-    pub max_chunk_len: usize,
-    state: State,
-    shutdown: Arc<AtomicBool>,
+}
+
+impl Default for JmapEventSourceOptions {
+    fn default() -> Self {
+        Self {
+            last_event_id: None,
+            max_frame_len: JMAP_DEFAULT_MAX_FRAME_LEN,
+        }
+    }
+}
+
+/// One push notification, from a frame naming the `state` event or none.
+///
+/// A frame with no data reads as the default [`JmapStateChange`], its
+/// `changed` map empty: a keep-alive.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JmapEventSourceFrame {
+    /// The decoded StateChange.
+    pub change: JmapStateChange,
+    /// The last event id the server set, to hand back as
+    /// [`JmapEventSourceOptions::last_event_id`] when reconnecting.
+    pub id: Option<String>,
+}
+
+/// What [`jmap_event_source_next`] read: a StateChange, or a ping.
+///
+/// A ping hands control back to the caller between two StateChanges, at
+/// the pace the subscription asked (`ping_seconds`), so that it checks
+/// its own stop condition, as a shutdown flag, without waiting for the
+/// next change.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JmapEventSourceEvent {
+    /// A frame naming the `state` event or none.
+    Change(JmapEventSourceFrame),
+    /// A frame naming the `ping` event (RFC 8620 §7.3), its data unread.
+    Ping,
+}
+
+/// An open Event Source subscription: the stream its body comes on, and
+/// the frames parsed so far.
+///
+/// Its connection stays busy until [`jmap_event_source_close`] closes it,
+/// the server ends the stream, or the client is dropped: a source dropped
+/// unclosed leaves it open, but on [`JmapClientStd`], which closes the
+/// stream of such a source before its next request.
+///
+/// [`JmapClientStd`]: crate::client::JmapClientStd
+#[derive(Debug)]
+#[must_use = "close a source with `jmap_event_source_close`, or its connection stays open"]
+pub struct JmapEventSource {
+    stream: HttpStream,
+    parser: SseFrameParser,
+    done: Arc<AtomicBool>,
 }
 
 impl JmapEventSource {
@@ -236,242 +229,228 @@ impl JmapEventSource {
         format!("{base}{sep}types={types}&closeafter={close_after}&ping={ping}")
     }
 
-    /// Builds the subscription URL from the session and prepares the initial
-    /// `GET` request bytes.
-    ///
-    /// `types` filters JMAP data types (empty = all). `ping_seconds` sets the
-    /// server heartbeat cadence. `close_after` picks the lifecycle (see
-    /// [`JmapCloseAfter`]). Flip `shutdown` to wind the coroutine down.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        types: &[&str],
-        ping_seconds: u64,
-        close_after: JmapCloseAfter,
-        shutdown: Arc<AtomicBool>,
-        opts: JmapEventSourceOptions,
-    ) -> Result<Self, JmapEventSourceError> {
-        let url_str = Self::subscribe_url(session, types, ping_seconds, close_after);
-        let url = Url::parse(&url_str).map_err(|_| JmapEventSourceError::InvalidUrl(url_str))?;
+    /// Whether the stream ended, or was closed.
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
 
-        let mut request = HttpRequest::get(url.clone())
-            .header("Accept", "text/event-stream")
-            .header("Authorization", http_auth.expose_secret());
+    /// The last event id the server set so far.
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.parser.last_event_id()
+    }
 
-        if let Some(id) = opts.last_event_id {
-            if id.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-                return Err(JmapEventSourceError::InvalidLastEventId);
-            }
+    /// Marks the stream ended or closed.
+    fn end(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
 
-            request = request.header("Last-Event-ID", id);
+    /// A watch on this source, for the client that opened it to find it
+    /// dropped before its end.
+    #[cfg(feature = "std")]
+    pub(crate) fn lease(&self) -> JmapEventSourceLease {
+        JmapEventSourceLease {
+            stream: self.stream,
+            done: self.done.clone(),
         }
-
-        debug!("prepare event source subscription request");
-        trace!(
-            "subscription url: {}://{}{}",
-            url.scheme(),
-            url.host_str().unwrap_or_default(),
-            url.path(),
-        );
-
-        Ok(Self {
-            max_frame_len: JMAP_DEFAULT_MAX_FRAME_LEN,
-            max_chunk_len: JMAP_DEFAULT_MAX_CHUNK_LEN,
-            state: State::SendingRequest(request.to_http_11_vec()?),
-            shutdown,
-        })
     }
 }
 
-impl JmapCoroutine for JmapEventSource {
-    type Yield = JmapEventSourceYield;
-    type Return = Result<(), JmapEventSourceError>;
+/// What a client keeps of a [`JmapEventSource`] it opened: its stream, and
+/// whether it ended, shared with the source.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub(crate) struct JmapEventSourceLease {
+    /// The stream the source reads.
+    pub(crate) stream: HttpStream,
+    done: Arc<AtomicBool>,
+}
 
-    /// Advances the coroutine.
-    ///
-    /// `None` on the initial call; `Some(data)` after a
-    /// [`JmapEventSourceYield::WantsRead`]. `Some(&[])` is EOF: it's an error
-    /// during the head stage, a clean `Complete(Ok(()))` during streaming.
-    fn resume(&mut self, mut arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        if self.shutdown.load(Ordering::SeqCst) {
-            self.state = State::Done;
-            return JmapCoroutineState::Complete(Ok(()));
+#[cfg(feature = "std")]
+impl JmapEventSourceLease {
+    /// Whether the source ended, its stream then closed or read whole.
+    pub(crate) fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// Whether the source was dropped, this lease the last to hold its
+    /// state.
+    pub(crate) fn is_dropped(&self) -> bool {
+        Arc::strong_count(&self.done) == 1
+    }
+}
+
+/// Subscribes to the Event Source of `session`.
+///
+/// `types` filters JMAP data types (empty = all). `ping_seconds` sets the
+/// server heartbeat cadence, each ping handing control back
+/// ([`JmapEventSourceEvent::Ping`]): keep it under the read timeout of the
+/// host, 60 s for the std client. `close_after` picks the lifecycle (see
+/// [`JmapCloseAfter`]).
+pub async fn jmap_event_source_open<V>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    types: &[&str],
+    ping_seconds: u64,
+    close_after: JmapCloseAfter,
+    opts: JmapEventSourceOptions,
+) -> Result<JmapEventSource, JmapEventSourceError>
+where
+    V: Yields<HttpStreamOpen> + Yields<HttpStreamClose>,
+{
+    let url_str = JmapEventSource::subscribe_url(session, types, ping_seconds, close_after);
+    let url = Url::parse(&url_str).map_err(|_| JmapEventSourceError::InvalidUrl(url_str))?;
+
+    let mut request = HttpRequest::get(url)
+        .header("Accept", "text/event-stream")
+        .header("Authorization", http_auth.expose_secret());
+
+    if let Some(id) = opts.last_event_id {
+        if id.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(JmapEventSourceError::InvalidLastEventId);
         }
 
-        loop {
-            match &mut self.state {
-                State::SendingRequest(_) => {
-                    let State::SendingRequest(bytes) = mem::replace(
-                        &mut self.state,
-                        State::ReadingHead(Http11HeadersRead::default()),
-                    ) else {
-                        unreachable!()
-                    };
-                    return JmapCoroutineState::Yielded(JmapEventSourceYield::WantsWrite(bytes));
+        request = request.header("Last-Event-ID", id);
+    }
+
+    debug!("subscribe to the JMAP event source");
+    trace!("subscription url: {}", JmapUrlLog(request.url.as_str()));
+
+    let params = HttpSendParams {
+        max_body_len: usize::MAX,
+        ..HttpSendParams::new(request)
+    };
+
+    let head = http_stream_open(io, params).await?;
+
+    if !head.response.status.is_success() {
+        let _ = http_stream_close(io, head.stream).await;
+        return Err(JmapEventSourceError::HttpStatus(*head.response.status));
+    }
+
+    let mut parser = SseFrameParser::default();
+    parser.max_line_len = opts.max_frame_len;
+    parser.max_event_len = opts.max_frame_len;
+
+    Ok(JmapEventSource {
+        stream: head.stream,
+        parser,
+        done: Arc::default(),
+    })
+}
+
+/// Reads `source` until its next StateChange or ping, `None` once the
+/// server ended the stream.
+///
+/// A ping comes as [`JmapEventSourceEvent::Ping`], handing control back
+/// for the caller to stop or read on. A frame naming another event is
+/// skipped. A frame too large, or whose data is no StateChange, closes
+/// the stream and fails.
+pub async fn jmap_event_source_next<V: HttpStreamIo>(
+    io: Io<V>,
+    source: &mut JmapEventSource,
+) -> Result<Option<JmapEventSourceEvent>, JmapEventSourceError> {
+    loop {
+        let frame = match source.parser.next_frame() {
+            Ok(frame) => frame,
+            Err(
+                SseFrameParserError::LineTooLarge(max) | SseFrameParserError::EventTooLarge(max),
+            ) => {
+                jmap_event_source_end(io, source).await;
+                return Err(JmapEventSourceError::FrameTooLarge(max));
+            }
+        };
+
+        if let Some(frame) = frame {
+            match frame.event.as_deref() {
+                None | Some("state") => (),
+                Some("ping") => return Ok(Some(JmapEventSourceEvent::Ping)),
+                Some(event) => {
+                    trace!("ignore event `{event}`");
+                    continue;
                 }
-                State::ReadingHead(head) => match head.resume(arg.take()) {
-                    HttpCoroutineState::Yielded(HttpYield::WantsRead) => {
-                        return JmapCoroutineState::Yielded(JmapEventSourceYield::WantsRead);
-                    }
-                    HttpCoroutineState::Yielded(HttpYield::WantsWrite(_)) => {
-                        unreachable!("Http11HeadersRead never writes");
-                    }
-                    HttpCoroutineState::Complete(Err(err)) => {
-                        return JmapCoroutineState::Complete(Err(err.into()));
-                    }
-                    HttpCoroutineState::Complete(Ok(Http11HeadersReadOutput {
-                        response,
-                        remaining,
-                        keep_alive: _,
-                    })) => {
-                        if !response.status.is_success() {
-                            return JmapCoroutineState::Complete(Err(
-                                JmapEventSourceError::HttpStatus(*response.status),
-                            ));
-                        }
-                        let chunked = response
-                            .header(HTTP_TRANSFER_ENCODING)
-                            .is_some_and(|enc| enc.eq_ignore_ascii_case("chunked"));
-                        if !chunked {
-                            return JmapCoroutineState::Complete(Err(
-                                JmapEventSourceError::NotChunked,
-                            ));
-                        }
-                        // NOTE: head reader may over-read past `\r\n\r\n`
-                        // into the chunked body; prime the chunk decoder so
-                        // the SSE parser never sees `<hex>\r\n` size headers.
-                        let mut chunks = Http11ChunksReadStream::default();
-                        chunks.max_chunk_len = self.max_chunk_len;
+            }
 
-                        let pending = if remaining.is_empty() {
-                            None
-                        } else {
-                            match chunks.resume(Some(&remaining)) {
-                                HttpCoroutineState::Yielded(
-                                    Http11ChunksReadStreamYield::Frame { body },
-                                ) => Some(body),
-                                HttpCoroutineState::Yielded(
-                                    Http11ChunksReadStreamYield::WantsRead,
-                                ) => None,
-                                HttpCoroutineState::Complete(Ok(_)) => {
-                                    self.state = State::Done;
-                                    return JmapCoroutineState::Complete(Ok(()));
-                                }
-                                HttpCoroutineState::Complete(Err(err)) => {
-                                    return JmapCoroutineState::Complete(Err(err.into()));
-                                }
-                            }
-                        };
-                        let mut parser = SseFrameParser::default();
-                        parser.max_line_len = self.max_frame_len;
-                        parser.max_event_len = self.max_frame_len;
-
-                        self.state = State::Streaming {
-                            chunks,
-                            parser,
-                            pending,
-                        };
-                        // NOTE: fall into the streaming arm so the parser
-                        // drains the primed buffer before asking for bytes.
-                    }
-                },
-                State::Streaming {
-                    chunks,
-                    parser,
-                    pending,
-                } => {
-                    let parser_input = pending.take();
-
-                    match parser.resume(parser_input.as_deref()) {
-                        HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) => {
-                            if let Some(event) = &frame.event
-                                && event != "state"
-                            {
-                                trace!("ignore event `{event}`");
-                                continue;
-                            }
-
-                            return match JmapStateChange::parse(&frame.data) {
-                                Ok(change) => {
-                                    let id = frame.id;
-                                    let frame = JmapEventSourceYield::Frame { change, id };
-                                    JmapCoroutineState::Yielded(frame)
-                                }
-                                Err(err) => JmapCoroutineState::Complete(Err(err.into())),
-                            };
-                        }
-                        HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => {
-                            match chunks.resume(arg.take()) {
-                                HttpCoroutineState::Yielded(
-                                    Http11ChunksReadStreamYield::Frame { body },
-                                ) => {
-                                    *pending = Some(body);
-                                }
-                                HttpCoroutineState::Complete(Ok(_)) => {
-                                    self.state = State::Done;
-                                    return JmapCoroutineState::Complete(Ok(()));
-                                }
-                                HttpCoroutineState::Yielded(
-                                    Http11ChunksReadStreamYield::WantsRead,
-                                ) => {
-                                    return JmapCoroutineState::Yielded(
-                                        JmapEventSourceYield::WantsRead,
-                                    );
-                                }
-                                HttpCoroutineState::Complete(Err(err)) => {
-                                    return JmapCoroutineState::Complete(Err(err.into()));
-                                }
-                            }
-                        }
-                        HttpCoroutineState::Complete(Err(
-                            SseFrameParserError::LineTooLarge(max)
-                            | SseFrameParserError::EventTooLarge(max),
-                        )) => {
-                            let err = JmapEventSourceError::FrameTooLarge(max);
-                            self.state = State::Done;
-                            return JmapCoroutineState::Complete(Err(err));
-                        }
-                    }
+            return match JmapStateChange::parse(&frame.data) {
+                Ok(change) => {
+                    let id = frame.id;
+                    let frame = JmapEventSourceFrame { change, id };
+                    Ok(Some(JmapEventSourceEvent::Change(frame)))
                 }
-                State::Done => return JmapCoroutineState::Complete(Ok(())),
+                Err(err) => {
+                    jmap_event_source_end(io, source).await;
+                    Err(err.into())
+                }
+            };
+        }
+
+        if source.is_done() {
+            return Ok(None);
+        }
+
+        match http_stream_read(io, source.stream).await {
+            Ok(Some(piece)) => source.parser.feed(&piece),
+            Ok(None) => source.end(),
+            Err(HttpSendError::Send(
+                Http11SendError::Eof | Http11SendError::ReadChunks(Http11ChunksReadError::Eof),
+            )) => {
+                debug!("JMAP event source ended mid-body");
+                source.end();
+            }
+            Err(err) => {
+                source.end();
+                return Err(err.into());
             }
         }
     }
 }
 
-/// Internal progression state of [`JmapEventSource`].
-enum State {
-    /// Initial: yield the GET request bytes once, then transition to head.
-    SendingRequest(Vec<u8>),
-    /// Resuming [`Http11HeadersRead`] on the response.
-    ReadingHead(Http11HeadersRead),
-    /// Pumping chunks into the SSE parser, decoding each frame as a
-    /// `JmapStateChange`.
-    Streaming {
-        chunks: Http11ChunksReadStream,
-        parser: SseFrameParser,
-        /// Decoded chunk body waiting to be fed to the SSE parser.
-        pending: Option<Vec<u8>>,
-    },
-    /// Terminal: shutdown flipped, or stream finished.
-    Done,
+/// Ends `source` before the server did; nothing is asked once it ended.
+pub async fn jmap_event_source_close<V: Yields<HttpStreamClose>>(
+    io: Io<V>,
+    mut source: JmapEventSource,
+) -> Result<(), JmapEventSourceError> {
+    if source.is_done() {
+        return Ok(());
+    }
+
+    source.end();
+    http_stream_close(io, source.stream).await?;
+    Ok(())
+}
+
+/// Closes `source` after a failure of its own, the failure being what the
+/// caller hears of.
+async fn jmap_event_source_end<V: Yields<HttpStreamClose>>(
+    io: Io<V>,
+    source: &mut JmapEventSource,
+) {
+    if !source.is_done() {
+        source.end();
+        let _ = http_stream_close(io, source.stream).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::AtomicBool;
-
     use alloc::{
         collections::BTreeMap,
         format,
         string::{String, ToString},
-        sync::Arc,
+        vec,
         vec::Vec,
     };
 
-    use secrecy::SecretString;
+    use io_http::coroutine::{Http, HttpOutput, HttpYield};
 
-    use crate::rfc8620::{event_source::subscribe::*, event_source::*, session::JmapSession};
+    use crate::{
+        rfc8620::{event_source::subscribe::*, event_source::*, session::JmapSession},
+        script::*,
+    };
+
+    const IO: Io<Http> = Io::new();
+
+    type Frames = Result<Vec<JmapEventSourceFrame>, JmapEventSourceError>;
 
     fn synthetic_session() -> JmapSession {
         JmapSession {
@@ -485,6 +464,53 @@ mod tests {
             event_source_url: String::new(),
             state: String::new(),
         }
+    }
+
+    fn sse_session() -> JmapSession {
+        JmapSession {
+            event_source_url: "https://example.org/sse".into(),
+            ..synthetic_session()
+        }
+    }
+
+    /// Opens a subscription with `opts`, then reads its StateChanges until
+    /// the stream ends or fails, the pings left out.
+    async fn frames(opts: JmapEventSourceOptions) -> Frames {
+        let session = sse_session();
+        let auth = SecretString::from("Bearer t");
+        let close_after = JmapCloseAfter::No;
+        let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
+        let mut source = open.await?;
+        let mut frames = Vec::new();
+
+        while let Some(event) = jmap_event_source_next(IO, &mut source).await? {
+            if let JmapEventSourceEvent::Change(frame) = event {
+                frames.push(frame);
+            }
+        }
+
+        Ok(frames)
+    }
+
+    /// Streams the body `pieces` after a chunked 200 head.
+    fn streaming(
+        max_frame_len: usize,
+        pieces: &[&[u8]],
+        end: Option<HttpOutput<'static>>,
+    ) -> Run<Frames> {
+        let opts = JmapEventSourceOptions {
+            max_frame_len,
+            ..Default::default()
+        };
+
+        let mut replies = vec![open(200, &[("Transfer-Encoding", "chunked")])];
+        replies.extend(pieces.iter().map(|bytes| piece(Some(bytes))));
+        replies.extend(end);
+        script(frames(opts), replies)
+    }
+
+    fn closed(run: &Run<Frames>) -> bool {
+        matches!(run.asked.last(), Some(HttpYield::StreamClose(_)))
     }
 
     #[test]
@@ -545,121 +571,152 @@ mod tests {
             ..synthetic_session()
         };
         let auth = SecretString::from("Bearer t".to_string());
-        let shutdown = Arc::new(AtomicBool::new(false));
         let opts = JmapEventSourceOptions::default();
-        let mut es =
-            JmapEventSource::new(&session, &auth, &[], 30, JmapCloseAfter::No, shutdown, opts)
-                .unwrap();
-
-        let JmapCoroutineState::Yielded(JmapEventSourceYield::WantsWrite(bytes)) = es.resume(None)
-        else {
-            panic!("expected initial WantsWrite");
-        };
-        let req = core::str::from_utf8(&bytes).unwrap().to_ascii_lowercase();
+        let close_after = JmapCloseAfter::No;
+        let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
+        let req = wire(&request(open)).to_ascii_lowercase();
         assert!(req.contains("\r\nhost: example.org:8443\r\n"), "{req}");
     }
 
     #[test]
-    fn frame_of_another_event_is_ignored() {
-        let mut es = streaming(JMAP_DEFAULT_MAX_FRAME_LEN);
+    fn stream_open_asks_an_unbounded_body() {
+        let run = streaming(JMAP_DEFAULT_MAX_FRAME_LEN, &[], Some(piece(None)));
 
-        expect_wants_read(&mut es, &chunk(b"event: other\ndata: hello\n\n"));
-    }
-
-    #[test]
-    fn frame_yields_its_event_id() {
-        let mut es = streaming(JMAP_DEFAULT_MAX_FRAME_LEN);
-        let frame =
-            b"id: evt-1\nevent: state\ndata: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
-
-        match es.resume(Some(&chunk(frame))) {
-            JmapCoroutineState::Yielded(JmapEventSourceYield::Frame { id, .. }) => {
-                assert_eq!(id.as_deref(), Some("evt-1"));
-            }
-            other => panic!("expected Frame yield, got {other:?}"),
+        match run.asked.first() {
+            Some(HttpYield::StreamOpen(params)) => assert_eq!(params.max_body_len, usize::MAX),
+            _ => panic!("expected a stream open first"),
         }
     }
 
     #[test]
-    fn last_event_id_is_sent_and_checked() {
-        let session = JmapSession {
-            event_source_url: "https://example.org/sse".into(),
-            ..synthetic_session()
-        };
-        let auth = SecretString::from("Bearer t".to_string());
-        let subscribe = |id: &str| {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let opts = JmapEventSourceOptions {
-                last_event_id: Some(id.into()),
-            };
-            JmapEventSource::new(&session, &auth, &[], 30, JmapCloseAfter::No, shutdown, opts)
+    fn frame_of_another_event_is_ignored() {
+        let run = streaming(
+            JMAP_DEFAULT_MAX_FRAME_LEN,
+            &[b"event: other\ndata: hello\n\n"],
+            Some(piece(None)),
+        );
+
+        assert!(run.output.unwrap().is_empty());
+        assert_eq!(run.asked.len(), 3);
+    }
+
+    /// A ping hands control back, no read asked past it, and the caller
+    /// reads on.
+    #[test]
+    fn ping_hands_control_back() {
+        let next_two = async {
+            let session = sse_session();
+            let auth = SecretString::from("Bearer t");
+            let opts = JmapEventSourceOptions::default();
+            let close_after = JmapCloseAfter::No;
+            let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
+            let mut source = open.await?;
+            let first = jmap_event_source_next(IO, &mut source).await?;
+            let second = jmap_event_source_next(IO, &mut source).await?;
+            Ok::<_, JmapEventSourceError>((first, second))
         };
 
-        let mut es = subscribe("evt-1").unwrap();
-        let JmapCoroutineState::Yielded(JmapEventSourceYield::WantsWrite(bytes)) = es.resume(None)
-        else {
-            panic!("expected initial WantsWrite");
+        let ping: &[u8] = b"event: ping\ndata: {\"interval\":30}\n\n";
+        let replies = vec![open(200, &[]), piece(Some(ping)), piece(None)];
+        let (first, second) = script(next_two, replies).output.unwrap();
+
+        assert_eq!(first, Some(JmapEventSourceEvent::Ping));
+        assert_eq!(second, None);
+    }
+
+    #[test]
+    fn frame_yields_its_event_id() {
+        let frame =
+            b"id: evt-1\nevent: state\ndata: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
+        let run = streaming(JMAP_DEFAULT_MAX_FRAME_LEN, &[frame], Some(piece(None)));
+        let frames = run.output.unwrap();
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id.as_deref(), Some("evt-1"));
+    }
+
+    #[test]
+    fn last_event_id_is_sent_and_checked() {
+        let session = sse_session();
+        let auth = SecretString::from("Bearer t".to_string());
+        let subscribe = |id: &str| {
+            let opts = JmapEventSourceOptions {
+                last_event_id: Some(id.into()),
+                ..Default::default()
+            };
+            jmap_event_source_open(IO, &session, &auth, &[], 30, JmapCloseAfter::No, opts)
         };
-        let req = core::str::from_utf8(&bytes).unwrap();
+
+        let req = wire(&request(subscribe("evt-1")));
         assert!(req.contains("\r\nLast-Event-ID: evt-1\r\n"), "{req}");
 
         for id in ["evt\r\nX-Injected: 1", "evt\n", "evt\0"] {
+            let run = script(subscribe(id), vec![]);
             assert!(matches!(
-                subscribe(id).err(),
-                Some(JmapEventSourceError::InvalidLastEventId)
+                run.output,
+                Err(JmapEventSourceError::InvalidLastEventId)
             ));
         }
     }
 
     #[test]
-    fn authorization_with_cr_lf_returns_invalid_request() {
+    fn invalid_url_error_keeps_no_userinfo_nor_query() {
+        let url = "https://alice:hunter2@exa mple.org/sse?token=s3cr3t";
         let session = JmapSession {
-            event_source_url: "https://example.org/sse".into(),
+            event_source_url: url.into(),
             ..synthetic_session()
         };
-        let auth = SecretString::from("Bearer t\r\nX-Injected: 1".to_string());
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let auth = SecretString::from("Bearer t");
         let opts = JmapEventSourceOptions::default();
-        let es = JmapEventSource::new(&session, &auth, &[], 30, JmapCloseAfter::No, shutdown, opts);
+        let close_after = JmapCloseAfter::No;
+        let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
+        let err = script(open, vec![]).output.unwrap_err();
+        let message = err.to_string();
 
-        match es.err() {
-            Some(JmapEventSourceError::InvalidRequest(HttpRequestError::InvalidHeaderValue(
-                name,
-            ))) => assert_eq!(name, "Authorization"),
-            other => panic!("expected InvalidRequest, got {other:?}"),
-        }
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
+
+        let debug = alloc::format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(
+            matches!(&err, JmapEventSourceError::InvalidUrl(full) if full.contains("hunter2")),
+            "{err:?}"
+        );
     }
 
-    // NOTE: regression guard. Head reader over-reads into the chunked body;
-    // those leftover bytes must go through the chunk decoder, not straight
-    // to the SSE parser. This body splits `data:` across two chunks so the
-    // broken path produces invalid JSON.
+    /// The credential goes up unchecked: the host serialising the request
+    /// refuses it, io-http's layer with `InvalidRequest`.
+    #[test]
+    fn authorization_with_cr_lf_returns_invalid_request() {
+        let session = sse_session();
+        let auth = SecretString::from("Bearer t\r\nX-Injected: 1".to_string());
+        let opts = JmapEventSourceOptions::default();
+        let close_after = JmapCloseAfter::No;
+        let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
+        let (output, written) = layered(open, &[]);
+
+        match output {
+            Err(JmapEventSourceError::Send(HttpSendError::Send(
+                Http11SendError::InvalidRequest(err),
+            ))) => assert_eq!(
+                err,
+                io_http::rfc9110::request::HttpRequestError::InvalidHeaderValue(
+                    "Authorization".into()
+                )
+            ),
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+
+        assert!(written.is_empty());
+    }
+
+    /// The head and the start of the chunked body come in one read: the
+    /// leftover bytes go through io-http's chunk decoder, never straight to
+    /// the SSE parser. The body splits `data:` across two chunks, so the
+    /// broken path produces invalid JSON.
     #[test]
     fn streaming_head_leftover_is_chunk_decoded() {
-        let session = JmapSession {
-            event_source_url: "https://example.org/sse".into(),
-            ..synthetic_session()
-        };
-        let auth = SecretString::from("Bearer t".to_string());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut es = JmapEventSource::new(
-            &session,
-            &auth,
-            &["Email"],
-            30,
-            JmapCloseAfter::State,
-            shutdown,
-            JmapEventSourceOptions::default(),
-        )
-        .unwrap();
-
-        // NOTE: drain the initial GET-request write so the next resume
-        // enters the ReadingHead arm.
-        let JmapCoroutineState::Yielded(JmapEventSourceYield::WantsWrite(_)) = es.resume(None)
-        else {
-            panic!("expected initial WantsWrite");
-        };
-
         let part1 = "event: state\ndata: {\"@type\":\"StateChange\",\"changed\":{\"u1\":";
         let part2 = "{\"Email\":\"s1\"}}}\n\n";
         let chunked = format!(
@@ -668,144 +725,149 @@ mod tests {
             part2.len(),
         );
         let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n";
-        let mut wire: Vec<u8> = head.as_bytes().to_vec();
-        wire.extend_from_slice(chunked.as_bytes());
+        let wire = format!("{head}{chunked}");
 
-        // NOTE: head + body arrive in one socket read; matches the Fastmail
-        // trace shape that triggered the bug.
-        match es.resume(Some(&wire)) {
-            JmapCoroutineState::Yielded(JmapEventSourceYield::Frame { change, .. }) => {
-                assert_eq!(change.r#type, "StateChange");
-                assert_eq!(change.changed["u1"]["Email"], "s1");
-            }
-            other => panic!("expected Frame yield, got {other:?}"),
-        }
+        let (frames, _) = layered(
+            frames(JmapEventSourceOptions::default()),
+            &[wire.as_bytes()],
+        );
+        let frames = frames.unwrap();
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].change.r#type, "StateChange");
+        assert_eq!(frames[0].change.changed["u1"]["Email"], "s1");
     }
 
     #[test]
     fn line_that_never_ends_returns_frame_too_large() {
-        let mut es = streaming(JMAP_DEFAULT_MAX_FRAME_LEN);
         let body = [b'a'; 16 * 1024];
+        let pieces = [&body[..], &body, &body, &body, b"a"];
+        let run = streaming(JMAP_DEFAULT_MAX_FRAME_LEN, &pieces, Some(close()));
 
-        for _ in 0..4 {
-            expect_wants_read(&mut es, &chunk(&body));
-        }
-
-        match es.resume(Some(&chunk(b"a"))) {
-            JmapCoroutineState::Complete(Err(JmapEventSourceError::FrameTooLarge(
-                JMAP_DEFAULT_MAX_FRAME_LEN,
-            ))) => {}
-            other => panic!("expected FrameTooLarge, got {other:?}"),
-        }
+        assert!(matches!(
+            run.output,
+            Err(JmapEventSourceError::FrameTooLarge(
+                JMAP_DEFAULT_MAX_FRAME_LEN
+            ))
+        ));
+        assert!(closed(&run));
     }
 
     #[test]
     fn data_lines_without_blank_line_return_frame_too_large() {
-        let mut es = streaming(64);
+        let line: &[u8] = b"data: 0123456789\r\n";
+        let pieces = [
+            line,
+            line,
+            line,
+            line,
+            b"data: 01234567890123456789\n",
+            b"data:\n",
+        ];
+        let run = streaming(64, &pieces, Some(close()));
 
-        // NOTE: 43 bytes of data once joined by a LF, 64 with the fifth
-        for _ in 0..4 {
-            expect_wants_read(&mut es, &chunk(b"data: 0123456789\r\n"));
-        }
-
-        expect_wants_read(&mut es, &chunk(b"data: 01234567890123456789\n"));
-
-        match es.resume(Some(&chunk(b"data:\n"))) {
-            JmapCoroutineState::Complete(Err(JmapEventSourceError::FrameTooLarge(64))) => {}
-            other => panic!("expected FrameTooLarge, got {other:?}"),
-        }
+        assert!(matches!(
+            run.output,
+            Err(JmapEventSourceError::FrameTooLarge(64))
+        ));
+        assert!(closed(&run));
     }
 
     #[test]
     fn frames_and_comments_within_limit_keep_streaming() {
-        let mut es = streaming(64);
+        let comment: &[u8] = b": 0123456789 0123456789 0123456789\n";
+        let frame: &[u8] = b": ping\ndata: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
+        let pieces = [
+            comment, comment, comment, comment, frame, frame, frame, frame,
+        ];
+        let run = streaming(64, &pieces, Some(piece(None)));
 
-        for _ in 0..4 {
-            expect_wants_read(&mut es, &chunk(b": 0123456789 0123456789 0123456789\n"));
-        }
-
-        for _ in 0..4 {
-            let frame = b": ping\ndata: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
-
-            match es.resume(Some(&chunk(frame))) {
-                JmapCoroutineState::Yielded(JmapEventSourceYield::Frame { .. }) => {}
-                other => panic!("expected Frame yield, got {other:?}"),
-            }
-        }
+        assert_eq!(run.output.unwrap().len(), 4);
     }
 
     #[test]
     fn chunk_of_small_frames_over_max_frame_len_streams_every_frame() {
-        let mut es = streaming(JMAP_DEFAULT_MAX_FRAME_LEN);
         let frame = b"data: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
         let body = frame.repeat(2000);
         assert!(body.len() > JMAP_DEFAULT_MAX_FRAME_LEN);
 
-        let chunk = chunk(&body);
-        let mut arg = Some(chunk.as_slice());
-        let mut frames = 0;
+        let run = streaming(JMAP_DEFAULT_MAX_FRAME_LEN, &[&body], Some(piece(None)));
 
-        loop {
-            match es.resume(arg.take()) {
-                JmapCoroutineState::Yielded(JmapEventSourceYield::Frame { .. }) => frames += 1,
-                JmapCoroutineState::Yielded(JmapEventSourceYield::WantsRead) => break,
-                other => panic!("expected Frame or WantsRead, got {other:?}"),
-            }
-        }
+        assert_eq!(run.output.unwrap().len(), 2000);
+        assert_eq!(run.asked.len(), 3);
+    }
 
-        assert_eq!(frames, 2000);
+    /// A chunk is a transport unit io-http decodes: one larger than a
+    /// mebibyte, in pieces, no longer fails the stream.
+    #[test]
+    fn chunk_over_a_mebibyte_streams_in_pieces() {
+        let frame = b"data: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
+        let body = frame.repeat(1024 * 1024 / frame.len() + 1);
+        let chunked = format!("{:x}\r\n", body.len());
+        let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunked}");
+        let mut wire = head.into_bytes();
+        wire.extend_from_slice(&body);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let reads: Vec<&[u8]> = wire.chunks(64 * 1024).collect();
+        let (frames, _) = layered(frames(JmapEventSourceOptions::default()), &reads);
+
+        assert_eq!(frames.unwrap().len(), body.len() / frame.len());
     }
 
     #[test]
-    fn chunk_over_max_chunk_len_returns_chunk_too_large() {
-        let mut es = streaming(JMAP_DEFAULT_MAX_FRAME_LEN);
+    fn non_success_status_closes_the_stream() {
+        let replies = vec![open(401, &[]), close()];
+        let run = script(frames(JmapEventSourceOptions::default()), replies);
 
-        match es.resume(Some(b"100001\r\n")) {
-            JmapCoroutineState::Complete(Err(JmapEventSourceError::ReadChunks(
-                Http11ChunksReadStreamError::ChunkTooLarge(JMAP_DEFAULT_MAX_CHUNK_LEN),
-            ))) => {}
-            other => panic!("expected ChunkTooLarge, got {other:?}"),
-        }
+        assert!(matches!(
+            run.output,
+            Err(JmapEventSourceError::HttpStatus(401))
+        ));
+        assert!(closed(&run));
     }
 
-    fn streaming(max_frame_len: usize) -> JmapEventSource {
-        let session = JmapSession {
-            event_source_url: "https://example.org/sse".into(),
-            ..synthetic_session()
-        };
-        let auth = SecretString::from("Bearer t".to_string());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let opts = JmapEventSourceOptions::default();
-        let mut es =
-            JmapEventSource::new(&session, &auth, &[], 30, JmapCloseAfter::No, shutdown, opts)
-                .unwrap();
-        es.max_frame_len = max_frame_len;
+    #[test]
+    fn end_of_stream_mid_body_ends_the_frames() {
+        let frame: &[u8] = b"data: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
+        let eof = HttpOutput::StreamRead(Err(HttpSendError::Send(Http11SendError::ReadChunks(
+            Http11ChunksReadError::Eof,
+        ))));
+        let run = streaming(JMAP_DEFAULT_MAX_FRAME_LEN, &[frame], Some(eof));
 
-        let JmapCoroutineState::Yielded(JmapEventSourceYield::WantsWrite(_)) = es.resume(None)
-        else {
-            panic!("expected initial WantsWrite");
-        };
-
-        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let JmapCoroutineState::Yielded(JmapEventSourceYield::WantsRead) = es.resume(Some(head))
-        else {
-            panic!("expected WantsRead after the head");
-        };
-
-        es
+        assert_eq!(run.output.unwrap().len(), 1);
     }
 
-    fn expect_wants_read(es: &mut JmapEventSource, bytes: &[u8]) {
-        match es.resume(Some(bytes)) {
-            JmapCoroutineState::Yielded(JmapEventSourceYield::WantsRead) => {}
-            other => panic!("expected WantsRead, got {other:?}"),
-        }
+    #[test]
+    fn interrupted_read_fails_and_asks_nothing_more() {
+        let interrupted =
+            HttpOutput::StreamRead(Err(HttpSendError::Net(io_free::net::NetError::Interrupted)));
+        let run = streaming(JMAP_DEFAULT_MAX_FRAME_LEN, &[], Some(interrupted));
+
+        assert!(matches!(
+            run.output,
+            Err(JmapEventSourceError::Send(HttpSendError::Net(
+                io_free::net::NetError::Interrupted
+            )))
+        ));
+        assert!(!closed(&run));
     }
 
-    fn chunk(body: &[u8]) -> Vec<u8> {
-        let mut chunk = format!("{:x}\r\n", body.len()).into_bytes();
-        chunk.extend_from_slice(body);
-        chunk.extend_from_slice(b"\r\n");
-        chunk
+    #[test]
+    fn closing_an_ended_stream_asks_nothing() {
+        let close_ended = async {
+            let session = sse_session();
+            let auth = SecretString::from("Bearer t");
+            let opts = JmapEventSourceOptions::default();
+            let close_after = JmapCloseAfter::State;
+            let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
+            let mut source = open.await?;
+            while jmap_event_source_next(IO, &mut source).await?.is_some() {}
+            assert!(source.is_done());
+            jmap_event_source_close(IO, source).await
+        };
+
+        let replies = vec![open(200, &[]), piece(None)];
+        script(close_ended, replies).output.unwrap();
     }
 }

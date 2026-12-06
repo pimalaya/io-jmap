@@ -1,78 +1,45 @@
-//! JMAP `PushSubscription/get` coroutine (RFC 8620 §7.2.1): builds a custom
-//! get batch (no generic [`JmapGet`](crate::rfc8620::get::JmapGet) reuse
-//! because the method takes no `accountId` and returns no `state`).
+//! JMAP `PushSubscription/get` coroutine (RFC 8620 §7.2.1): sends its own
+//! get call rather than the generic [`jmap_get`], the method taking no
+//! `accountId` and returning no `state`.
+//!
+//! [`jmap_get`]: crate::rfc8620::get::jmap_get
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::{
-//!         session::JmapSession,
-//!         push_subscription::get::{JmapPushSubscriptionGet, JmapPushSubscriptionGetOptions},
-//!     },
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8620::push_subscription::get::JmapPushSubscriptionGetOptions,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine = JmapPushSubscriptionGet::new(
-//!     &session,
-//!     &auth,
-//!     JmapPushSubscriptionGetOptions::default(),
-//! )
-//! .unwrap();
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! let out = client
+//!     .push_subscription_get(JmapPushSubscriptionGetOptions::default())
+//!     .unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} push subscriptions", out.subscriptions.len());
+//! println!("{} subscriptions", out.subscriptions.len());
 //! ```
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
-use crate::{
-    coroutine::*,
-    jmap_try,
-    rfc8620::{
-        JMAP_CORE_CAPABILITY, error::JmapMethodError, push_subscription::JmapPushSubscription,
-        request::JmapBatch, send::*, session::JmapSession,
-    },
+use crate::rfc8620::{
+    JMAP_CORE_CAPABILITY,
+    error::JmapMethodError,
+    push_subscription::JmapPushSubscription,
+    send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
+    session::JmapSession,
 };
 
 /// Failure causes during a JMAP `PushSubscription/get` flow.
@@ -95,7 +62,7 @@ pub enum JmapPushSubscriptionGetError {
     Method(#[from] JmapMethodError),
 }
 
-/// Options for [`JmapPushSubscriptionGet::new`].
+/// Options for [`jmap_push_subscription_get`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapPushSubscriptionGetOptions {
     /// Restrict the fetch to these subscription IDs; `None` fetches all.
@@ -106,86 +73,40 @@ pub struct JmapPushSubscriptionGetOptions {
     pub properties: Option<Vec<String>>,
 }
 
-/// Successful terminal output of [`JmapPushSubscriptionGet`].
+jmap_call_error!(JmapPushSubscriptionGetError);
+
+/// Successful output of [`jmap_push_subscription_get`].
 #[derive(Clone, Debug)]
 pub struct JmapPushSubscriptionGetOutput {
     /// The fetched push subscriptions.
     pub subscriptions: Vec<JmapPushSubscription>,
     /// The requested ids the server did not find.
     pub not_found: Vec<String>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `PushSubscription/get` method.
-pub struct JmapPushSubscriptionGet {
-    state: State,
-}
+/// Fetches the push subscriptions of the credential (RFC 8620 §7.2.1).
+pub async fn jmap_push_subscription_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    opts: JmapPushSubscriptionGetOptions,
+) -> Result<JmapPushSubscriptionGetOutput, JmapPushSubscriptionGetError> {
+    let args = PushSubscriptionGetArgs {
+        ids: opts.ids.as_deref(),
+        properties: opts.properties.as_deref(),
+    };
 
-impl JmapPushSubscriptionGet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        opts: JmapPushSubscriptionGetOptions,
-    ) -> Result<Self, JmapPushSubscriptionGetError> {
-        let args = serde_json::to_value(PushSubscriptionGetArgs {
-            ids: opts.ids.as_deref(),
-            properties: opts.properties.as_deref(),
-        })
+    let using = vec![JMAP_CORE_CAPABILITY.into()];
+    let request = jmap_request_one("PushSubscription/get", using, &args)
         .map_err(JmapPushSubscriptionGetError::SerializeArgs)?;
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let response: PushSubscriptionGetResponse =
+        serde_json::from_str(args.get()).map_err(JmapPushSubscriptionGetError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add("PushSubscription/get", args);
-        let request = batch.into_request(vec![JMAP_CORE_CAPABILITY.into()]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, &session.api_url, request)?),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapPushSubscriptionGet {
-    type Yield = JmapYield;
-    type Return = Result<JmapPushSubscriptionGetOutput, JmapPushSubscriptionGetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapPushSubscriptionGetError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<PushSubscriptionGetResponse>(args.get()) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapPushSubscriptionGetOutput {
-                        subscriptions: r.list,
-                        not_found: r.not_found,
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapPushSubscriptionGetError::ParseResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapPushSubscriptionGetOutput {
+        subscriptions: response.list,
+        not_found: response.not_found,
+    })
 }
 
 #[derive(Serialize)]
@@ -209,13 +130,13 @@ struct PushSubscriptionGetResponse {
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
+    use alloc::vec;
 
-    use crate::rfc8620::push_subscription::get::*;
+    use io_http::coroutine::{Http, HttpOutput};
 
-    fn make_auth() -> SecretString {
-        SecretString::from("Bearer test")
-    }
+    use crate::{rfc8620::push_subscription::get::*, script::*};
+
+    const IO: Io<Http> = Io::new();
 
     fn make_session() -> JmapSession {
         serde_json::from_str(
@@ -234,39 +155,26 @@ mod tests {
         .unwrap()
     }
 
-    fn make_get() -> JmapPushSubscriptionGet {
-        JmapPushSubscriptionGet::new(
-            &make_session(),
-            &make_auth(),
-            JmapPushSubscriptionGetOptions::default(),
-        )
-        .unwrap()
+    async fn get() -> Result<JmapPushSubscriptionGetOutput, JmapPushSubscriptionGetError> {
+        let session = make_session();
+        let auth = SecretString::from("Bearer test");
+        let opts = JmapPushSubscriptionGetOptions::default();
+        jmap_push_subscription_get(IO, &session, &auth, opts).await
     }
 
-    fn build_http_reply(body: &[u8]) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body);
-        bytes
+    fn run(
+        reply: HttpOutput<'static>,
+    ) -> Result<JmapPushSubscriptionGetOutput, JmapPushSubscriptionGetError> {
+        script(get(), vec![reply]).output
     }
 
     #[test]
     fn request_omits_account_id() {
-        let mut cor = make_get();
-        let bytes = expect_wants_write(&mut cor, None);
-        let request = String::from_utf8(bytes).unwrap();
-        assert!(!request.contains("accountId"));
+        let request = request(get());
+        assert!(!wire(&request).contains("accountId"));
     }
-
     #[test]
     fn success_returns_ok_without_state() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["PushSubscription/get", {
                 "list": [{
@@ -280,8 +188,8 @@ mod tests {
             }, "c0"]],
             "sessionState": "s1"
         }"#;
-        let reply = build_http_reply(body);
-        let out = expect_complete_ok(&mut cor, &reply);
+        let reply = ok(body);
+        let out = run(reply).unwrap();
         assert_eq!(out.subscriptions.len(), 1);
         assert_eq!(out.subscriptions[0].id, "P1");
         assert_eq!(
@@ -293,42 +201,30 @@ mod tests {
 
     #[test]
     fn method_error_returns_method_error() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["error", {"type":"forbidden"}, "c0"]],
             "sessionState": "s1"
         }"#;
-        let reply = build_http_reply(body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(body);
+        let err = run(reply).unwrap_err();
         assert!(matches!(err, JmapPushSubscriptionGetError::Method(_)));
     }
 
     #[test]
     fn missing_response_returns_missing_response() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = build_http_reply(br#"{"methodResponses":[], "sessionState":"s1"}"#);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(br#"{"methodResponses":[], "sessionState":"s1"}"#);
+        let err = run(reply).unwrap_err();
         assert!(matches!(err, JmapPushSubscriptionGetError::MissingResponse));
     }
 
     #[test]
     fn parse_error_returns_parse_response() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["PushSubscription/get", {"list":"nope"}, "c0"]],
             "sessionState": "s1"
         }"#;
-        let reply = build_http_reply(body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(body);
+        let err = run(reply).unwrap_err();
         assert!(matches!(
             err,
             JmapPushSubscriptionGetError::ParseResponse(_)
@@ -337,49 +233,11 @@ mod tests {
 
     #[test]
     fn http_error_surfaces_as_send_error() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
-        let err = expect_complete_err(&mut cor, reply);
+        let reply = send(401, b"");
+        let err = run(reply).unwrap_err();
         assert!(matches!(
             err,
             JmapPushSubscriptionGetError::Send(JmapSendError::HttpStatus(401))
         ));
-    }
-
-    fn expect_wants_write(cor: &mut JmapPushSubscriptionGet, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut JmapPushSubscriptionGet) {
-        match cor.resume(None) {
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut JmapPushSubscriptionGet,
-        reply: &[u8],
-    ) -> JmapPushSubscriptionGetOutput {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut JmapPushSubscriptionGet,
-        reply: &[u8],
-    ) -> JmapPushSubscriptionGetError {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

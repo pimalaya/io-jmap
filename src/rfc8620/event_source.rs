@@ -1,8 +1,9 @@
 //! JMAP Event Source push channel (RFC 8620 §7.3 & §7.1).
 //!
-//! A streaming GET against
-//! [`JmapSession::event_source_url`](crate::rfc8620::session::JmapSession::event_source_url)
-//! yields W3C SSE frames carrying [`JmapStateChange`] payloads.
+//! A streaming GET against [`JmapSession::event_source_url`][url] yields
+//! W3C SSE frames carrying [`JmapStateChange`] payloads.
+//!
+//! [url]: crate::rfc8620::session::JmapSession::event_source_url
 
 use alloc::{
     collections::BTreeMap,
@@ -79,8 +80,9 @@ pub enum JmapCloseAfter {
     No,
     /// Close after the first [`JmapStateChange`]: frees the socket for
     /// follow-up `*/changes` + `*/get` POSTs, then resubscribe (IMAP
-    /// IDLE-like pattern). Recommended for
-    /// [`JmapEventSource`](crate::rfc8620::event_source::subscribe::JmapEventSource).
+    /// IDLE-like pattern). Recommended for [`JmapEventSource`][source].
+    ///
+    /// [source]: crate::rfc8620::event_source::subscribe::JmapEventSource
     State,
 }
 

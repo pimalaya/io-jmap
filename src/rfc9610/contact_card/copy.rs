@@ -4,72 +4,46 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     collections::BTreeMap,
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc9610::contact_card::copy::JmapContactCardCopy,
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc9610::contact_card::copy::JmapContactCardCopyArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapContactCardCopy::new(&session, &auth, "a2", BTreeMap::new()).unwrap();
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
+//! let copy = JmapContactCardCopyArgs {
+//!     id: "k1".into(),
+//!     address_book_ids: BTreeMap::from([("b1".into(), true)]),
 //! };
+//! let cards = BTreeMap::from([("c1".into(), copy)]);
+//! let out = client.contact_card_copy("a0", cards).unwrap();
 //!
-//! println!("{} created", out.created.len());
+//! println!("{} cards copied", out.created.len());
 //! ```
 
 use core::fmt;
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::{JmapMethodError, write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
     },
@@ -176,7 +150,9 @@ pub enum JmapContactCardCopyError {
     Method(#[from] JmapMethodError),
 }
 
-/// Successful terminal output of [`JmapContactCardCopy`].
+jmap_call_error!(JmapContactCardCopyError);
+
+/// Successful output of [`jmap_contact_card_copy`].
 #[derive(Clone, Debug)]
 pub struct JmapContactCardCopyOutput {
     /// The new server state after the call.
@@ -185,91 +161,37 @@ pub struct JmapContactCardCopyOutput {
     pub created: BTreeMap<String, JmapContactCard>,
     /// The failed copies, keyed by client id.
     pub not_created: BTreeMap<String, JmapContactCardCopyItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `ContactCard/copy` method.
-pub struct JmapContactCardCopy {
-    state: State,
-}
+/// Copies the `cards` of the account `from_account_id` into the contacts
+/// account of the session (`ContactCard/copy`).
+pub async fn jmap_contact_card_copy<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    from_account_id: impl Into<String>,
+    cards: BTreeMap<String, JmapContactCardCopyArgs>,
+) -> Result<JmapContactCardCopyOutput, JmapContactCardCopyError> {
+    let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
 
-impl JmapContactCardCopy {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        from_account_id: impl Into<String>,
-        cards: BTreeMap<String, JmapContactCardCopyArgs>,
-    ) -> Result<Self, JmapContactCardCopyError> {
-        let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let args = ContactCardCopyArgs {
+        from_account_id: from_account_id.into(),
+        account_id,
+        create: cards,
+    };
 
-        let args = serde_json::to_value(ContactCardCopyArgs {
-            from_account_id: from_account_id.into(),
-            account_id,
-            create: cards,
-        })
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_CONTACTS_CAPABILITY.into()];
+    let request = jmap_request_one("ContactCard/copy", using, &args)
         .map_err(JmapContactCardCopyError::SerializeArgs)?;
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let response: SetResponse<JmapContactCard, JmapContactCardCopyItemError> =
+        serde_json::from_str(args.get()).map_err(JmapContactCardCopyError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add("ContactCard/copy", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_CONTACTS_CAPABILITY.into(),
-        ]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapContactCardCopy {
-    type Yield = JmapYield;
-    type Return = Result<JmapContactCardCopyOutput, JmapContactCardCopyError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapContactCardCopyError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<
-                    SetResponse<JmapContactCard, JmapContactCardCopyItemError>,
-                >(args.get())
-                {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapContactCardCopyOutput {
-                        new_state: r.new_state.unwrap_or_default(),
-                        created: r.created.unwrap_or_default(),
-                        not_created: r.not_created.unwrap_or_default(),
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapContactCardCopyError::ParseResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapContactCardCopyOutput {
+        new_state: response.new_state.unwrap_or_default(),
+        created: response.created.unwrap_or_default(),
+        not_created: response.not_created.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]
@@ -282,9 +204,13 @@ struct ContactCardCopyArgs {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString};
+    use alloc::{string::ToString, vec};
 
-    use crate::rfc9610::contact_card::copy::*;
+    use io_http::coroutine::Http;
+
+    use crate::{rfc9610::contact_card::copy::*, script::*};
+
+    const IO: Io<Http> = Io::new();
 
     #[test]
     fn refusal_without_new_state_returns_ok() {
@@ -306,7 +232,7 @@ mod tests {
         };
         let cards = BTreeMap::from([("c1".to_string(), copy)]);
         let auth = SecretString::from("Bearer t");
-        let mut coroutine = JmapContactCardCopy::new(&session, &auth, "a0", cards).unwrap();
+        let coroutine = jmap_contact_card_copy(IO, &session, &auth, "a0", cards);
 
         let body = br#"{
             "methodResponses": [["ContactCard/copy", {
@@ -315,25 +241,7 @@ mod tests {
             }, "c0"]],
             "sessionState": "s1"
         }"#;
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
-
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_))
-        ));
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsRead)
-        ));
-        let out = match coroutine.resume(Some(&reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        };
+        let out = script(coroutine, vec![ok(body)]).output.unwrap();
 
         assert_eq!(out.new_state, "");
         assert!(matches!(

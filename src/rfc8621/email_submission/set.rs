@@ -4,35 +4,19 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     collections::BTreeMap,
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email_submission::set::{JmapEmailSubmissionCreate, JmapEmailSubmissionSet},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::email_submission::set::JmapEmailSubmissionCreate,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
 //! let mut submissions = BTreeMap::new();
 //! submissions.insert(
 //!     "c1".to_string(),
@@ -42,39 +26,23 @@
 //!         envelope: None,
 //!     },
 //! );
-//! let mut coroutine = JmapEmailSubmissionSet::new(&session, &auth, submissions).unwrap();
-//! let mut arg = None;
+//! let out = client.email_submission_set(submissions).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} created", out.created.len());
+//! println!("{} submissions created", out.created.len());
 //! ```
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::JmapMethodError,
-        request::JmapBatch,
         send::*,
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
@@ -156,7 +124,7 @@ pub enum JmapEmailSubmissionSetError {
     Method(#[from] JmapMethodError),
 }
 
-/// Successful terminal output of [`JmapEmailSubmissionSet`].
+/// Successful output of [`jmap_email_submission_set`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailSubmissionSetOutput {
     /// The new server state after the call.
@@ -171,124 +139,67 @@ pub struct JmapEmailSubmissionSetOutput {
     /// An `Err` is that call failing whole, or its response being
     /// unreadable: the submissions in `created` went out all the same.
     pub email_set: Option<Result<JmapEmailSetOutput, JmapMethodError>>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `EmailSubmission/set` method.
-pub struct JmapEmailSubmissionSet {
-    state: State,
-}
+/// Submits emails for sending (`EmailSubmission/set`).
+///
+/// `args` is either the full [`JmapEmailSubmissionSetArgs`], or only the map
+/// of client-assigned IDs to [`JmapEmailSubmissionCreate`].
+pub async fn jmap_email_submission_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: impl Into<JmapEmailSubmissionSetArgs>,
+) -> Result<JmapEmailSubmissionSetOutput, JmapEmailSubmissionSetError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
 
-impl JmapEmailSubmissionSet {
-    /// `args` is either the full [`JmapEmailSubmissionSetArgs`], or only
-    /// the map of client-assigned IDs to [`JmapEmailSubmissionCreate`].
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: impl Into<JmapEmailSubmissionSetArgs>,
-    ) -> Result<Self, JmapEmailSubmissionSetError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
-
-        let args = serde_json::to_value(EmailSubmissionSetRequest {
-            account_id,
-            args: args.into(),
-        })
+    let using = vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_MAIL_CAPABILITY.into(),
+        JMAP_SUBMISSION_CAPABILITY.into(),
+    ];
+    let args = EmailSubmissionSetRequest {
+        account_id,
+        args: args.into(),
+    };
+    let request = jmap_request_one("EmailSubmission/set", using, &args)
         .map_err(JmapEmailSubmissionSetError::SerializeArgs)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add("EmailSubmission/set", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-            JMAP_SUBMISSION_CAPABILITY.into(),
-        ]);
+    let response = jmap_send(io, http_auth, &session.api_url, &request).await?;
+    let mut responses = response.method_responses.into_iter();
 
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
+    let first = responses
+        .next()
+        .ok_or(JmapEmailSubmissionSetError::MissingResponse)?;
+    let call_id = first.2.clone();
+    let args = jmap_method_args(first)?;
+    let r: SetResponse<JmapEmailSubmission, JmapEmailSubmissionSetItemError> =
+        serde_json::from_str(args.get()).map_err(JmapEmailSubmissionSetError::ParseResponse)?;
 
-impl JmapCoroutine for JmapEmailSubmissionSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailSubmissionSetOutput, JmapEmailSubmissionSetError>;
+    let email_set = responses
+        .find(|(name, _, id)| *id == call_id && (name == "Email/set" || name == "error"))
+        .map(|response| {
+            let args = jmap_method_args(response)?;
+            let r: SetResponse<JmapEmail, JmapEmailSetItemError> =
+                serde_json::from_str(args.get()).map_err(JmapMethodError::unreadable)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
+            Ok(JmapEmailSetOutput {
+                new_state: r.new_state.unwrap_or_default(),
+                created: r.created.unwrap_or_default(),
+                updated: r.updated.unwrap_or_default(),
+                destroyed: r.destroyed.unwrap_or_default(),
+                not_created: r.not_created.unwrap_or_default(),
+                not_updated: r.not_updated.unwrap_or_default(),
+                not_destroyed: r.not_destroyed.unwrap_or_default(),
+            })
+        });
 
-                let mut responses = response.method_responses.into_iter();
-
-                let Some((name, args, call_id)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapEmailSubmissionSetError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                let r = match serde_json::from_str::<
-                    SetResponse<JmapEmailSubmission, JmapEmailSubmissionSetItemError>,
-                >(args.get())
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let err = JmapEmailSubmissionSetError::ParseResponse(err);
-                        return JmapCoroutineState::Complete(Err(err));
-                    }
-                };
-
-                let email_set = responses
-                    .find(|(name, _, id)| {
-                        *id == call_id && (name == "Email/set" || name == "error")
-                    })
-                    .map(|(name, args, _)| {
-                        if name == "error" {
-                            let err = serde_json::from_str::<JmapMethodError>(args.get())
-                                .unwrap_or_else(JmapMethodError::unreadable);
-                            return Err(err);
-                        }
-
-                        let r: SetResponse<JmapEmail, JmapEmailSetItemError> =
-                            serde_json::from_str(args.get())
-                                .map_err(JmapMethodError::unreadable)?;
-
-                        Ok(JmapEmailSetOutput {
-                            new_state: r.new_state.unwrap_or_default(),
-                            created: r.created.unwrap_or_default(),
-                            updated: r.updated.unwrap_or_default(),
-                            destroyed: r.destroyed.unwrap_or_default(),
-                            not_created: r.not_created.unwrap_or_default(),
-                            not_updated: r.not_updated.unwrap_or_default(),
-                            not_destroyed: r.not_destroyed.unwrap_or_default(),
-                            keep_alive,
-                        })
-                    });
-
-                JmapCoroutineState::Complete(Ok(JmapEmailSubmissionSetOutput {
-                    new_state: r.new_state.unwrap_or_default(),
-                    created: r.created.unwrap_or_default(),
-                    not_created: r.not_created.unwrap_or_default(),
-                    email_set,
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapEmailSubmissionSetOutput {
+        new_state: r.new_state.unwrap_or_default(),
+        created: r.created.unwrap_or_default(),
+        not_created: r.not_created.unwrap_or_default(),
+        email_set,
+    })
 }
 
 #[derive(Serialize)]

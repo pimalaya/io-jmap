@@ -4,75 +4,43 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::vacation_response::set::{JmapVacationResponseSet, JmapVacationResponseUpdate},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::vacation_response::set::JmapVacationResponseUpdate,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
 //! let patch = JmapVacationResponseUpdate {
 //!     is_enabled: Some(true),
 //!     subject: Some(Some("Out of office".into())),
 //!     ..Default::default()
 //! };
-//! let mut coroutine = JmapVacationResponseSet::new(&session, &auth, patch).unwrap();
-//! let mut arg = None;
+//! let updated = client.vacation_response_set(patch).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("new state {}", out.new_state);
+//! println!("updated: {updated:?}");
 //! ```
 
 use core::fmt;
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::{JmapMethodError, write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
     },
     rfc8621::{
@@ -180,7 +148,9 @@ pub enum JmapVacationResponseSetError {
     Method(#[from] JmapMethodError),
 }
 
-/// Successful terminal output of [`JmapVacationResponseSet`].
+jmap_call_error!(JmapVacationResponseSetError);
+
+/// Successful output of [`jmap_vacation_response_set`].
 #[derive(Clone, Debug)]
 pub struct JmapVacationResponseSetOutput {
     /// The new server state after the call; empty when the server named
@@ -188,112 +158,58 @@ pub struct JmapVacationResponseSetOutput {
     pub new_state: String,
     /// The updated singleton, when the server echoed it back.
     pub updated: Option<JmapVacationResponse>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `VacationResponse/set` method.
-pub struct JmapVacationResponseSet {
-    state: State,
-}
+/// Updates the vacation response singleton (`VacationResponse/set`).
+pub async fn jmap_vacation_response_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    patch: JmapVacationResponseUpdate,
+) -> Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError> {
+    let account_id = session
+        .account_for(JMAP_VACATION_RESPONSE_CAPABILITY)
+        .or_else(|_| session.account_for(JMAP_MAIL_CAPABILITY))?;
+    let account_id = String::from(account_id);
 
-impl JmapVacationResponseSet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        patch: JmapVacationResponseUpdate,
-    ) -> Result<Self, JmapVacationResponseSetError> {
-        let account_id = session
-            .account_for(JMAP_VACATION_RESPONSE_CAPABILITY)
-            .or_else(|_| session.account_for(JMAP_MAIL_CAPABILITY))?;
-        let account_id = String::from(account_id);
-        let api_url = &session.api_url;
+    let args = VacationResponseSetArgs {
+        account_id,
+        update: BTreeMap::from([("singleton", patch)]),
+    };
 
-        let args = serde_json::to_value(VacationResponseSetArgs {
-            account_id,
-            update: BTreeMap::from([("singleton", patch)]),
-        })
+    let mut using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    if session
+        .capabilities
+        .contains_key(JMAP_VACATION_RESPONSE_CAPABILITY)
+    {
+        using.push(JMAP_VACATION_RESPONSE_CAPABILITY.into());
+    }
+
+    let request = jmap_request_one("VacationResponse/set", using, &args)
         .map_err(JmapVacationResponseSetError::SerializeArgs)?;
 
-        let mut using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
-        if session
-            .capabilities
-            .contains_key(JMAP_VACATION_RESPONSE_CAPABILITY)
-        {
-            using.push(JMAP_VACATION_RESPONSE_CAPABILITY.into());
-        }
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let r: VacationResponseSetResponse =
+        serde_json::from_str(args.get()).map_err(JmapVacationResponseSetError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add("VacationResponse/set", args);
-        let request = batch.into_request(using);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
+    if let Some(refusal) = r.not_updated.unwrap_or_default().into_values().next() {
+        let refusal =
+            serde_json::from_value(refusal).unwrap_or(JmapVacationResponseSetItemError::Other {
+                type_name: String::new(),
+                description: None,
+            });
+        return Err(JmapVacationResponseSetError::NotUpdated(refusal));
     }
-}
 
-impl JmapCoroutine for JmapVacationResponseSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapVacationResponseSetError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                let r = match serde_json::from_str::<VacationResponseSetResponse>(args.get()) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let err = JmapVacationResponseSetError::ParseResponse(err);
-                        return JmapCoroutineState::Complete(Err(err));
-                    }
-                };
-
-                if let Some(refusal) = r.not_updated.unwrap_or_default().into_values().next() {
-                    let refusal = serde_json::from_value(refusal).unwrap_or(
-                        JmapVacationResponseSetItemError::Other {
-                            type_name: String::new(),
-                            description: None,
-                        },
-                    );
-                    let err = JmapVacationResponseSetError::NotUpdated(refusal);
-                    return JmapCoroutineState::Complete(Err(err));
-                }
-
-                JmapCoroutineState::Complete(Ok(JmapVacationResponseSetOutput {
-                    new_state: r.new_state.unwrap_or_default(),
-                    updated: r
-                        .updated
-                        .unwrap_or_default()
-                        .into_values()
-                        .flatten()
-                        .find_map(|value| serde_json::from_value(value).ok()),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapVacationResponseSetOutput {
+        new_state: r.new_state.unwrap_or_default(),
+        updated: r
+            .updated
+            .unwrap_or_default()
+            .into_values()
+            .flatten()
+            .find_map(|value| serde_json::from_value(value).ok()),
+    })
 }
 
 #[derive(Serialize)]
@@ -306,12 +222,12 @@ struct VacationResponseSetArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VacationResponseSetResponse {
-    // NOTE: RFC 8620 §5.3 requires it, but Fastmail answers `null`.
+    /// RFC 8620 §5.3 requires it, but Fastmail answers `null`.
     #[serde(default)]
     new_state: Option<String>,
-    // NOTE: RFC 8620 §5.3 echoes only the properties the server changed
-    // itself, which Fastmail fills with the ones it was sent: a partial
-    // object, read as a whole response only when it is one.
+    /// RFC 8620 §5.3 echoes only the properties the server changed itself,
+    /// which Fastmail fills with the ones it was sent: a partial object,
+    /// read as a whole response only when it is one.
     #[serde(default)]
     updated: Option<BTreeMap<String, Option<serde_json::Value>>>,
     not_updated: Option<BTreeMap<String, serde_json::Value>>,
@@ -319,9 +235,13 @@ struct VacationResponseSetResponse {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString};
+    use alloc::{string::ToString, vec};
 
-    use super::*;
+    use io_http::coroutine::Http;
+
+    use crate::{rfc8621::vacation_response::set::*, script::*};
+
+    const IO: Io<Http> = Io::new();
 
     /// A field left `None` stays out of the patch, `Some(None)` clears it.
     #[test]
@@ -383,6 +303,10 @@ mod tests {
 
     /// Runs one `VacationResponse/set` against the response `body`.
     fn set(body: &[u8]) -> Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError> {
+        script(update(), vec![ok(body)]).output
+    }
+
+    async fn update() -> Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError> {
         let session: JmapSession = serde_json::from_value(serde_json::json!({
             "username": "",
             "accounts": {},
@@ -399,27 +323,7 @@ mod tests {
             is_enabled: Some(false),
             ..Default::default()
         };
-        let mut coroutine =
-            JmapVacationResponseSet::new(&session, &SecretString::from("Bearer t"), patch).unwrap();
-
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
-
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_))
-        ));
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsRead)
-        ));
-        match coroutine.resume(Some(&reply)) {
-            JmapCoroutineState::Complete(out) => out,
-            state => panic!("expected Complete, got {state:?}"),
-        }
+        let auth = SecretString::from("Bearer t");
+        jmap_vacation_response_set(IO, &session, &auth, patch).await
     }
 }

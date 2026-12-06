@@ -1,55 +1,23 @@
-//! JMAP `Mailbox/set` coroutine (RFC 8621 §2.6): wraps the generic [`JmapSet`]
-//! with [`JmapMailboxSetArgs`] (create/update/destroy) and decodes per-object
-//! [`JmapMailboxSetItemError`] payloads.
+//! JMAP `Mailbox/set` coroutine (RFC 8621 §2.6): [`jmap_mailbox_set`] sends
+//! [`JmapMailboxSetArgs`] (create/update/destroy) through the generic
+//! [`jmap_set_send`] and decodes per-object [`JmapMailboxSetItemError`]
+//! payloads.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::mailbox::set::{JmapMailboxSet, JmapMailboxSetArgs},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::mailbox::set::JmapMailboxSetArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapMailboxSet::new(&session, &auth, JmapMailboxSetArgs::default()).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! let out = client.mailbox_set(JmapMailboxSetArgs::default()).unwrap();
 //!
 //! println!("new state {}", out.new_state);
 //! ```
@@ -58,18 +26,17 @@ use core::fmt;
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::{write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
     },
@@ -239,9 +206,6 @@ pub enum JmapMailboxSetError {
     /// The session names no account to address the call to.
     #[error("JMAP Mailbox/set failed: {0}")]
     Account(#[from] JmapSessionAccountError),
-    /// The inner send coroutine failed.
-    #[error("JMAP Mailbox/set failed: {0}")]
-    Send(#[from] JmapSendError),
     /// The method arguments could not be serialized.
     #[error("JMAP Mailbox/set failed: serialize args: {0}")]
     SerializeArgs(#[source] serde_json::Error),
@@ -268,7 +232,7 @@ pub struct JmapMailboxSetArgs {
     pub on_destroy_remove_emails: Option<bool>,
 }
 
-/// Successful terminal output of [`JmapMailboxSet`].
+/// Successful output of [`jmap_mailbox_set`].
 #[derive(Clone, Debug)]
 pub struct JmapMailboxSetOutput {
     /// The new server state after the call.
@@ -285,89 +249,52 @@ pub struct JmapMailboxSetOutput {
     pub not_updated: BTreeMap<String, JmapMailboxSetItemError>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, JmapMailboxSetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Mailbox/set` method.
-pub struct JmapMailboxSet {
-    state: State,
-}
+/// Creates, updates and destroys mailboxes (`Mailbox/set`).
+pub async fn jmap_mailbox_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: JmapMailboxSetArgs,
+) -> Result<JmapMailboxSetOutput, JmapMailboxSetError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    let args = MailboxSetRequest { account_id, args };
+    let request = jmap_request_one("Mailbox/set", using, &args)
+        .map_err(JmapMailboxSetError::SerializeArgs)?;
 
-impl JmapMailboxSet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: JmapMailboxSetArgs,
-    ) -> Result<Self, JmapMailboxSetError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let JmapSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created,
+        not_updated,
+        not_destroyed,
+    } = jmap_set_send(io, http_auth, &session.api_url, &request).await?;
 
-        let json_args = serde_json::to_value(MailboxSetRequest { account_id, args })
-            .map_err(JmapMailboxSetError::SerializeArgs)?;
+    let parse = |map: BTreeMap<String, serde_json::Value>| {
+        map.into_iter()
+            .map(|(k, v)| {
+                let e = serde_json::from_value(v).unwrap_or(JmapMailboxSetItemError::Other {
+                    type_name: String::new(),
+                    description: None,
+                });
+                (k, e)
+            })
+            .collect()
+    };
 
-        let mut batch = JmapBatch::new();
-        batch.add("Mailbox/set", json_args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
-
-        let send = JmapSend::new(http_auth, api_url, request)?;
-        Ok(Self {
-            state: State::Set(JmapSet::from_send(send)),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapMailboxSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapMailboxSetOutput, JmapMailboxSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Set(set) => {
-                let JmapSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created,
-                    not_updated,
-                    not_destroyed,
-                    keep_alive,
-                } = jmap_try!(set, arg);
-                let parse = |map: BTreeMap<String, serde_json::Value>| {
-                    map.into_iter()
-                        .map(|(k, v)| {
-                            let e = serde_json::from_value(v).unwrap_or(
-                                JmapMailboxSetItemError::Other {
-                                    type_name: String::new(),
-                                    description: None,
-                                },
-                            );
-                            (k, e)
-                        })
-                        .collect()
-                };
-                JmapCoroutineState::Complete(Ok(JmapMailboxSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created: parse(not_created),
-                    not_updated: parse(not_updated),
-                    not_destroyed: parse(not_destroyed),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Set(JmapSet<JmapMailbox>),
+    Ok(JmapMailboxSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created: parse(not_created),
+        not_updated: parse(not_updated),
+        not_destroyed: parse(not_destroyed),
+    })
 }
 
 #[derive(Serialize)]

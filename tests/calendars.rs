@@ -1,49 +1,56 @@
 //! Tests for JMAP for Calendars (draft-ietf-jmap-calendars).
 //!
-//! All tests resume JMAP coroutines against pre-crafted in-memory HTTP
-//! response buffers. No network connection is made. Each helper returns
-//! the bytes the coroutine asked to write next to its terminal state,
-//! so a test can assert on the request it built as well as on the
+//! All tests run JMAP coroutines on a scripted host answering their HTTP
+//! request with a pre-crafted in-memory response. No network connection is
+//! made. Each helper returns the request the coroutine sent next to its
+//! output, so a test can assert on the request it built as well as on the
 //! response it decoded.
 
+mod script;
+
+use io_free::io::Io;
+use io_http::coroutine::Http;
 use io_jmap::{
     calendars::{
         calendar::{
             JmapCalendarAvailability,
-            changes::{JmapCalendarChanges, JmapCalendarChangesError, JmapCalendarChangesOptions},
+            changes::{
+                JmapCalendarChangesError, JmapCalendarChangesOptions, jmap_calendar_changes,
+            },
             get::{
-                JmapCalendarGet, JmapCalendarGetError, JmapCalendarGetOptions,
-                JmapCalendarGetOutput, JmapCalendarProperty,
+                JmapCalendarGetError, JmapCalendarGetOptions, JmapCalendarGetOutput,
+                JmapCalendarProperty, jmap_calendar_get,
             },
         },
         calendar_event::{
             JmapCalendarEvent,
             changes::{
-                JmapCalendarEventChanges, JmapCalendarEventChangesError,
-                JmapCalendarEventChangesOptions,
+                JmapCalendarEventChangesError, JmapCalendarEventChangesOptions,
+                jmap_calendar_event_changes,
             },
             get::{
-                JmapCalendarEventGet, JmapCalendarEventGetError, JmapCalendarEventGetOptions,
-                JmapCalendarEventGetOutput,
+                JmapCalendarEventGetError, JmapCalendarEventGetOptions, JmapCalendarEventGetOutput,
+                jmap_calendar_event_get,
             },
             query::{
-                JmapCalendarEventFilter, JmapCalendarEventQuery, JmapCalendarEventQueryError,
+                JmapCalendarEventFilter, JmapCalendarEventQueryError,
                 JmapCalendarEventQueryOptions, JmapCalendarEventQueryOutput,
                 JmapCalendarEventSortComparator, JmapCalendarEventSortProperty,
+                jmap_calendar_event_query,
             },
             set::{
-                JmapCalendarEventPatch, JmapCalendarEventSet, JmapCalendarEventSetArgs,
-                JmapCalendarEventSetError, JmapCalendarEventSetItemError,
-                JmapCalendarEventSetOutput,
+                JmapCalendarEventPatch, JmapCalendarEventSetArgs, JmapCalendarEventSetError,
+                JmapCalendarEventSetItemError, JmapCalendarEventSetOutput, jmap_calendar_event_set,
             },
         },
     },
-    coroutine::*,
     rfc8620::{
         changes::JmapChangesOutput, error::JmapMethodError, session::JmapSession, set::JmapSetError,
     },
 };
 use secrecy::SecretString;
+
+use crate::script::{body, ok, script};
 
 /// A minimal session object with a single calendar account `acc1`.
 const SESSION_JSON: &[u8] = br#"{
@@ -79,133 +86,65 @@ fn make_token() -> SecretString {
     SecretString::from("Bearer test-token")
 }
 
-fn http_ok(body: &[u8]) -> Vec<u8> {
-    let mut response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    response.extend_from_slice(body);
-    response
-}
+const IO: Io<Http> = Io::new();
 
-type Outcome<T, E> = (String, JmapCoroutineState<JmapYield, Result<T, E>>);
+type Outcome<T, E> = (String, Result<T, E>);
 
 fn run_calendar_get(
-    http_response_bytes: &[u8],
+    http_response_body: &[u8],
     opts: JmapCalendarGetOptions,
 ) -> Outcome<JmapCalendarGetOutput, JmapCalendarGetError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapCalendarGet::new(&session, &token, opts).unwrap();
-    let mut request = String::new();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                request.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return (request, any),
-        }
-    }
+    let coroutine = jmap_calendar_get(IO, &session, &token, opts);
+    let run = script(coroutine, vec![ok(http_response_body)]);
+    (run.wire(), run.output)
 }
 
 fn run_calendar_changes(
-    http_response_bytes: &[u8],
+    http_response_body: &[u8],
 ) -> Outcome<JmapChangesOutput, JmapCalendarChangesError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapCalendarChanges::new(
-        &session,
-        &token,
-        "s1",
-        JmapCalendarChangesOptions { max_changes: None },
-    )
-    .unwrap();
-    let mut request = String::new();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                request.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return (request, any),
-        }
-    }
+    let opts = JmapCalendarChangesOptions { max_changes: None };
+    let coroutine = jmap_calendar_changes(IO, &session, &token, "s1", opts);
+    let run = script(coroutine, vec![ok(http_response_body)]);
+    (run.wire(), run.output)
 }
 
 fn run_calendar_event_get(
-    http_response_bytes: &[u8],
+    http_response_body: &[u8],
     opts: JmapCalendarEventGetOptions,
 ) -> Outcome<JmapCalendarEventGetOutput, JmapCalendarEventGetError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapCalendarEventGet::new(&session, &token, opts).unwrap();
-    let mut request = String::new();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                request.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return (request, any),
-        }
-    }
+    let coroutine = jmap_calendar_event_get(IO, &session, &token, opts);
+    let run = script(coroutine, vec![ok(http_response_body)]);
+    (run.wire(), run.output)
 }
 
 fn run_calendar_event_query(
-    http_response_bytes: &[u8],
+    http_response_body: &[u8],
     opts: JmapCalendarEventQueryOptions,
 ) -> Outcome<JmapCalendarEventQueryOutput, JmapCalendarEventQueryError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapCalendarEventQuery::new(&session, &token, opts).unwrap();
-    let mut request = String::new();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                request.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return (request, any),
-        }
-    }
+    let coroutine = jmap_calendar_event_query(IO, &session, &token, opts);
+    let run = script(coroutine, vec![ok(http_response_body)]);
+    (run.wire(), run.output)
 }
 
 fn run_calendar_event_changes(
-    http_response_bytes: &[u8],
+    http_response_body: &[u8],
 ) -> Outcome<JmapChangesOutput, JmapCalendarEventChangesError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapCalendarEventChanges::new(
-        &session,
-        &token,
-        "s1",
-        JmapCalendarEventChangesOptions {
-            max_changes: Some(42),
-        },
-    )
-    .unwrap();
-    let mut request = String::new();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                request.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return (request, any),
-        }
-    }
+    let opts = JmapCalendarEventChangesOptions {
+        max_changes: Some(42),
+    };
+    let coroutine = jmap_calendar_event_changes(IO, &session, &token, "s1", opts);
+    let run = script(coroutine, vec![ok(http_response_body)]);
+    (run.wire(), run.output)
 }
 
 #[test]
@@ -253,8 +192,8 @@ fn calendar_get_ok() {
         ]),
     };
 
-    match run_calendar_get(&http_ok(body), opts) {
-        (request, JmapCoroutineState::Complete(Ok(out))) => {
+    match run_calendar_get(body, opts) {
+        (request, Ok(out)) => {
             assert!(
                 request.contains(r#""properties":["name","includeInAvailability","myRights"]"#),
                 "properties should serialize as their camelCase wire names: {request}"
@@ -312,8 +251,8 @@ fn calendar_get_method_error() {
       "sessionState": "s1"
     }"#;
 
-    match run_calendar_get(&http_ok(body), JmapCalendarGetOptions::default()) {
-        (_, JmapCoroutineState::Complete(Err(JmapCalendarGetError::Get(err)))) => {
+    match run_calendar_get(body, JmapCalendarGetOptions::default()) {
+        (_, Err(JmapCalendarGetError::Get(err))) => {
             assert!(err.to_string().contains("invalidArguments"), "{err}");
         }
         (_, other) => panic!("unexpected result: {other:?}"),
@@ -336,8 +275,8 @@ fn calendar_changes_ok() {
       "sessionState": "s2"
     }"#;
 
-    match run_calendar_changes(&http_ok(body)) {
-        (request, JmapCoroutineState::Complete(Ok(out))) => {
+    match run_calendar_changes(body) {
+        (request, Ok(out)) => {
             assert!(request.contains(r#""sinceState":"s1""#), "{request}");
             assert_eq!(out.new_state, "s2");
             assert!(!out.has_more_changes);
@@ -386,8 +325,8 @@ fn calendar_event_get_keeps_jscalendar_payload_raw() {
         ..Default::default()
     };
 
-    match run_calendar_event_get(&http_ok(body), opts) {
-        (request, JmapCoroutineState::Complete(Ok(out))) => {
+    match run_calendar_event_get(body, opts) {
+        (request, Ok(out)) => {
             assert!(
                 request.contains(r#""recurrenceOverridesBefore":"2026-09-01T00:00:00Z""#),
                 "the expansion window is an argument the generic get has no notion of: {request}"
@@ -452,8 +391,8 @@ fn calendar_event_get_round_trips() {
       "sessionState": "s2"
     }"#;
 
-    let (_, state) = run_calendar_event_get(&http_ok(body), JmapCalendarEventGetOptions::default());
-    let JmapCoroutineState::Complete(Ok(out)) = state else {
+    let (_, state) = run_calendar_event_get(body, JmapCalendarEventGetOptions::default());
+    let Ok(out) = state else {
         panic!("unexpected result: {state:?}");
     };
 
@@ -509,8 +448,8 @@ fn calendar_event_query_expands_recurrences() {
         ..Default::default()
     };
 
-    match run_calendar_event_query(&http_ok(body), opts) {
-        (request, JmapCoroutineState::Complete(Ok(out))) => {
+    match run_calendar_event_query(body, opts) {
+        (request, Ok(out)) => {
             assert!(request.contains(r#""expandRecurrences":true"#), "{request}");
             assert!(request.contains(r#""inCalendar":"cal1""#), "{request}");
             assert!(
@@ -550,9 +489,8 @@ fn calendar_event_query_missing_get_response() {
       "sessionState": "s2"
     }"#;
 
-    match run_calendar_event_query(&http_ok(body), JmapCalendarEventQueryOptions::default()) {
-        (_, JmapCoroutineState::Complete(Err(JmapCalendarEventQueryError::MissingGetResponse))) => {
-        }
+    match run_calendar_event_query(body, JmapCalendarEventQueryOptions::default()) {
+        (_, Err(JmapCalendarEventQueryError::MissingGetResponse)) => {}
         (_, other) => panic!("unexpected result: {other:?}"),
     }
 }
@@ -567,8 +505,8 @@ fn calendar_event_query_method_error() {
       "sessionState": "s2"
     }"#;
 
-    match run_calendar_event_query(&http_ok(body), JmapCalendarEventQueryOptions::default()) {
-        (_, JmapCoroutineState::Complete(Err(JmapCalendarEventQueryError::QueryMethod(err)))) => {
+    match run_calendar_event_query(body, JmapCalendarEventQueryOptions::default()) {
+        (_, Err(JmapCalendarEventQueryError::QueryMethod(err))) => {
             assert!(err.to_string().contains("unsupported filter"), "{err}");
         }
         (_, other) => panic!("unexpected result: {other:?}"),
@@ -591,8 +529,8 @@ fn calendar_event_changes_ok() {
       "sessionState": "s2"
     }"#;
 
-    match run_calendar_event_changes(&http_ok(body)) {
-        (request, JmapCoroutineState::Complete(Ok(out))) => {
+    match run_calendar_event_changes(body) {
+        (request, Ok(out)) => {
             assert!(request.contains(r#""maxChanges":42"#), "{request}");
             assert!(out.has_more_changes);
             assert_eq!(out.updated, vec!["ev1".to_string()]);
@@ -601,31 +539,22 @@ fn calendar_event_changes_ok() {
     }
 }
 
+/// Runs `CalendarEvent/set`, giving the JSON body of the request it sent
+/// next to its output.
 fn run_calendar_event_set(
-    http_response_bytes: &[u8],
+    http_response_body: &[u8],
     args: JmapCalendarEventSetArgs,
-) -> Outcome<JmapCalendarEventSetOutput, JmapCalendarEventSetError> {
+) -> (
+    serde_json::Value,
+    Result<JmapCalendarEventSetOutput, JmapCalendarEventSetError>,
+) {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapCalendarEventSet::new(&session, &token, args).unwrap();
-    let mut request = String::new();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-                request.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return (request, any),
-        }
-    }
-}
-
-/// The JSON body of a request the coroutine wrote, past its HTTP head.
-fn request_body(request: &str) -> serde_json::Value {
-    let (_, body) = request.split_once("\r\n\r\n").expect("an HTTP request");
-    serde_json::from_str(body).expect("a JSON body")
+    let coroutine = jmap_calendar_event_set(IO, &session, &token, args);
+    let run = script(coroutine, vec![ok(http_response_body)]);
+    let requests = run.requests();
+    assert_eq!(requests.len(), 1, "expected one request");
+    (body(requests[0]), run.output)
 }
 
 #[test]
@@ -675,12 +604,12 @@ fn calendar_event_set_writes_all_three_verbs_under_one_state() {
         send_scheduling_messages: true,
     };
 
-    let (request, state) = run_calendar_event_set(&http_ok(body), args);
-    let JmapCoroutineState::Complete(Ok(out)) = state else {
+    let (request, state) = run_calendar_event_set(body, args);
+    let Ok(out) = state else {
         panic!("unexpected result: {state:?}");
     };
 
-    let call = &request_body(&request)["methodCalls"][0];
+    let call = &request["methodCalls"][0];
     assert_eq!(call[0], "CalendarEvent/set");
     let sent = &call[1];
     assert_eq!(sent["accountId"], "acc1");
@@ -720,12 +649,12 @@ fn calendar_event_set_leaves_the_defaults_unsaid() {
         ..Default::default()
     };
 
-    let (request, state) = run_calendar_event_set(&http_ok(body), args);
-    let JmapCoroutineState::Complete(Ok(out)) = state else {
+    let (request, state) = run_calendar_event_set(body, args);
+    let Ok(out) = state else {
         panic!("unexpected result: {state:?}");
     };
 
-    let sent = &request_body(&request)["methodCalls"][0][1];
+    let sent = &request["methodCalls"][0][1];
     assert!(sent.get("ifInState").is_none(), "{sent}");
     assert!(
         sent.get("sendSchedulingMessages").is_none(),
@@ -758,8 +687,8 @@ fn calendar_event_set_types_each_refusal() {
       "sessionState": "s1"
     }"#;
 
-    let (_, state) = run_calendar_event_set(&http_ok(body), JmapCalendarEventSetArgs::default());
-    let JmapCoroutineState::Complete(Ok(out)) = state else {
+    let (_, state) = run_calendar_event_set(body, JmapCalendarEventSetArgs::default());
+    let Ok(out) = state else {
         panic!("unexpected result: {state:?}");
     };
 
@@ -823,11 +752,11 @@ fn calendar_event_set_state_mismatch() {
         ..Default::default()
     };
 
-    match run_calendar_event_set(&http_ok(body), args) {
+    match run_calendar_event_set(body, args) {
         (
             _,
-            JmapCoroutineState::Complete(Err(JmapCalendarEventSetError::Set(
-                JmapSetError::Method(err @ JmapMethodError::StateMismatch { .. }),
+            Err(JmapCalendarEventSetError::Set(JmapSetError::Method(
+                err @ JmapMethodError::StateMismatch { .. },
             ))),
         ) => assert_eq!(err.to_string(), "JMAP stateMismatch"),
         (_, other) => panic!("unexpected result: {other:?}"),

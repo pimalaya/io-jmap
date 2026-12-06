@@ -5,64 +5,31 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::mailbox::query::{JmapMailboxQuery, JmapMailboxQueryOptions},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::mailbox::query::JmapMailboxQueryOptions,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapMailboxQuery::new(&session, &auth, JmapMailboxQueryOptions::default()).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! let out = client.mailbox_query(JmapMailboxQueryOptions::default()).unwrap();
 //!
 //! println!("{} mailboxes", out.mailboxes.len());
 //! ```
 
 use alloc::{string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::JmapMethodError,
@@ -155,7 +122,7 @@ pub enum JmapMailboxQueryError {
     GetMethod(JmapMethodError),
 }
 
-/// Options for [`JmapMailboxQuery::new`].
+/// Options for [`jmap_mailbox_query`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapMailboxQueryOptions {
     /// Filter criteria; `None` matches all mailboxes.
@@ -170,7 +137,7 @@ pub struct JmapMailboxQueryOptions {
     pub properties: Option<Vec<JmapMailboxProperty>>,
 }
 
-/// Successful terminal output of [`JmapMailboxQuery`].
+/// Successful output of [`jmap_mailbox_query`].
 #[derive(Clone, Debug)]
 pub struct JmapMailboxQueryOutput {
     /// The fetched mailboxes.
@@ -185,148 +152,82 @@ pub struct JmapMailboxQueryOutput {
     pub position: u64,
     /// The state the query results were computed at.
     pub query_state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the combined `Mailbox/query` + `Mailbox/get`
-/// operation.
-pub struct JmapMailboxQuery {
-    state: State,
+/// Queries mailboxes and fetches the ones found in the same request
+/// (`Mailbox/query` then `Mailbox/get` on its `#ids`).
+pub async fn jmap_mailbox_query<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    opts: JmapMailboxQueryOptions,
+) -> Result<JmapMailboxQueryOutput, JmapMailboxQueryError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
+
+    let query_args = MailboxQueryArgs {
+        account_id: &account_id,
+        filter: opts.filter.as_ref(),
+        sort: opts.sort.as_deref(),
+        position: opts.position,
+        limit: opts.limit,
+        calculate_total: true,
+    };
+
+    let mut batch = JmapBatch::new();
+    let query_id = batch.add(
+        "Mailbox/query",
+        serde_json::to_value(&query_args).map_err(JmapMailboxQueryError::SerializeArgs)?,
+    );
+
+    let get_args = MailboxGetByRefArgs {
+        account_id: &account_id,
+        ids_ref: JmapResultReference {
+            result_of: &query_id,
+            name: "Mailbox/query",
+            path: "/ids",
+        },
+        properties: opts.properties.as_deref(),
+    };
+
+    batch.add(
+        "Mailbox/get",
+        serde_json::to_value(&get_args).map_err(JmapMailboxQueryError::SerializeArgs)?,
+    );
+
+    let request = batch.into_request(vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_MAIL_CAPABILITY.into(),
+    ]);
+
+    let response = jmap_send(io, http_auth, &session.api_url, &request).await?;
+    let mut responses = response.method_responses.into_iter();
+
+    let query = responses
+        .next()
+        .ok_or(JmapMailboxQueryError::MissingQueryResponse)?;
+    let query_args = jmap_method_args(query).map_err(JmapMailboxQueryError::QueryMethod)?;
+    let query_response: MailboxQueryResponse = serde_json::from_str(query_args.get())
+        .map_err(JmapMailboxQueryError::ParseQueryResponse)?;
+
+    let get = responses
+        .next()
+        .ok_or(JmapMailboxQueryError::MissingGetResponse)?;
+    let get_args = jmap_method_args(get).map_err(JmapMailboxQueryError::GetMethod)?;
+    let get_response: MailboxGetResponse =
+        serde_json::from_str(get_args.get()).map_err(JmapMailboxQueryError::ParseGetResponse)?;
+
+    let (list, unparsed) = split_unparsed(get_response.list);
+    let mailboxes = order_by_ids(list, &query_response.ids, |item| item.id.as_deref());
+
+    Ok(JmapMailboxQueryOutput {
+        mailboxes,
+        unparsed,
+        not_found: get_response.not_found,
+        total: query_response.total,
+        position: query_response.position,
+        query_state: query_response.query_state,
+    })
 }
-
-impl JmapMailboxQuery {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        opts: JmapMailboxQueryOptions,
-    ) -> Result<Self, JmapMailboxQueryError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
-
-        let query_args = MailboxQueryArgs {
-            account_id: &account_id,
-            filter: opts.filter.as_ref(),
-            sort: opts.sort.as_deref(),
-            position: opts.position,
-            limit: opts.limit,
-            calculate_total: true,
-        };
-
-        let mut batch = JmapBatch::new();
-        let query_id = batch.add(
-            "Mailbox/query",
-            serde_json::to_value(&query_args).map_err(JmapMailboxQueryError::SerializeArgs)?,
-        );
-
-        let get_args = MailboxGetByRefArgs {
-            account_id: &account_id,
-            ids_ref: JmapResultReference {
-                result_of: &query_id,
-                name: "Mailbox/query",
-                path: "/ids",
-            },
-            properties: opts.properties.as_deref(),
-        };
-
-        batch.add(
-            "Mailbox/get",
-            serde_json::to_value(&get_args).map_err(JmapMailboxQueryError::SerializeArgs)?,
-        );
-
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapMailboxQuery {
-    type Yield = JmapYield;
-    type Return = Result<JmapMailboxQueryOutput, JmapMailboxQueryError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let mut responses = response.method_responses.into_iter();
-
-                let Some((query_name, query_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapMailboxQueryError::MissingQueryResponse,
-                    ));
-                };
-
-                if query_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(query_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(JmapMailboxQueryError::QueryMethod(
-                        err,
-                    )));
-                }
-
-                let query_response =
-                    match serde_json::from_str::<MailboxQueryResponse>(query_args.get()) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return JmapCoroutineState::Complete(Err(
-                                JmapMailboxQueryError::ParseQueryResponse(err),
-                            ));
-                        }
-                    };
-
-                let Some((get_name, get_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapMailboxQueryError::MissingGetResponse,
-                    ));
-                };
-
-                if get_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(get_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(JmapMailboxQueryError::GetMethod(
-                        err,
-                    )));
-                }
-
-                match serde_json::from_str::<MailboxGetResponse>(get_args.get()) {
-                    Ok(r) => {
-                        let (list, unparsed) = split_unparsed(r.list);
-                        let mailboxes =
-                            order_by_ids(list, &query_response.ids, |item| item.id.as_deref());
-
-                        JmapCoroutineState::Complete(Ok(JmapMailboxQueryOutput {
-                            mailboxes,
-                            unparsed,
-                            not_found: r.not_found,
-                            total: query_response.total,
-                            position: query_response.position,
-                            query_state: query_response.query_state,
-                            keep_alive,
-                        }))
-                    }
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapMailboxQueryError::ParseGetResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MailboxQueryArgs<'a> {

@@ -1,7 +1,7 @@
 //! JMAP session object (RFC 8620 §2): the account map and capability set
 //! returned by the well-known session URL.
 
-use core::fmt::Write;
+use core::fmt::{self, Write};
 
 use alloc::{collections::BTreeMap, string::String};
 
@@ -10,10 +10,13 @@ use serde_json::Value;
 use thiserror::Error;
 use url::{ParseError, Url};
 
-use crate::rfc8620::{JMAP_CORE_CAPABILITY, JmapCoreCapability};
+use crate::rfc8620::{JMAP_CORE_CAPABILITY, JmapCoreCapability, JmapUrlLog};
 
 /// The JMAP session object returned by the well-known URL (RFC 8620 §2).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Its `Debug` shows the four URLs without their userinfo, query and
+/// fragment, where a server may put a token.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JmapSession {
     /// The username associated with the credentials used to fetch the
@@ -35,6 +38,22 @@ pub struct JmapSession {
     pub event_source_url: String,
     /// The opaque server state; changes when the session object changes.
     pub state: String,
+}
+
+impl fmt::Debug for JmapSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JmapSession")
+            .field("username", &self.username)
+            .field("accounts", &self.accounts)
+            .field("primary_accounts", &self.primary_accounts)
+            .field("capabilities", &self.capabilities)
+            .field("api_url", &JmapUrlLog(self.api_url.as_str()))
+            .field("download_url", &JmapUrlLog(&self.download_url))
+            .field("upload_url", &JmapUrlLog(&self.upload_url))
+            .field("event_source_url", &JmapUrlLog(&self.event_source_url))
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 impl JmapSession {
@@ -132,6 +151,8 @@ pub struct JmapAccountInfo {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use serde_json::json;
 
     use super::*;
@@ -204,5 +225,23 @@ mod tests {
             download.as_str(),
             "https://api.example.com/d/u42/a%2Fb%20c/message.eml?accept=message%2Frfc822"
         );
+    }
+
+    /// The URLs a server hands out may carry a token in their userinfo or
+    /// query, which the debug output of a session leaves out.
+    #[test]
+    fn debug_keeps_no_url_secret() {
+        let secret = "https://alice:hunter2@api.example.com/jmap/?token=s3cr3t";
+        let mut session = session(json!({}));
+        session.api_url = secret.parse().unwrap();
+        session.download_url = secret.into();
+        session.upload_url = secret.into();
+        session.event_source_url = secret.into();
+
+        let debug = format!("{session:?}");
+
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("https://api.example.com/jmap/"), "{debug}");
     }
 }

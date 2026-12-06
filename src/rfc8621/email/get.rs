@@ -1,81 +1,43 @@
-//! JMAP `Email/get` coroutine (RFC 8621 §4.5): wraps the generic [`JmapGet`]
+//! JMAP `Email/get` coroutine (RFC 8621 §4.5): the generic [`jmap_get_send`]
 //! with the `Email/get`-specific args shape (property selection, body-value
 //! fetch toggles) and a typed [`JmapEmail`] decoder.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email::get::{JmapEmailGet, JmapEmailGetOptions},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::email::get::JmapEmailGetOptions,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine = JmapEmailGet::new(
-//!     &session,
-//!     &auth,
-//!     vec!["e1".into()],
-//!     JmapEmailGetOptions {
-//!         fetch_text_body_values: true,
-//!         ..Default::default()
-//!     },
-//! )
-//! .unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! let opts = JmapEmailGetOptions {
+//!     fetch_text_body_values: true,
+//!     ..Default::default()
 //! };
+//! let out = client.email_get(vec!["e1".into()], opts).unwrap();
 //!
 //! println!("{} emails", out.emails.len());
 //! ```
 
 use alloc::{string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         get::*,
-        request::JmapBatch,
-        send::*,
+        send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
     },
     rfc8621::{
@@ -90,9 +52,6 @@ pub enum JmapEmailGetError {
     /// The session names no account to address the call to.
     #[error("JMAP Email/get failed: {0}")]
     Account(#[from] JmapSessionAccountError),
-    /// The inner send coroutine failed.
-    #[error("JMAP Email/get failed: {0}")]
-    Send(#[from] JmapSendError),
     /// The method arguments could not be serialized.
     #[error("JMAP Email/get failed: serialize args: {0}")]
     SerializeArgs(#[source] serde_json::Error),
@@ -101,7 +60,7 @@ pub enum JmapEmailGetError {
     Get(#[from] JmapGetError),
 }
 
-/// Options for [`JmapEmailGet::new`].
+/// Options for [`jmap_email_get`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapEmailGetOptions {
     /// Restrict the returned properties; `None` returns all.
@@ -114,7 +73,7 @@ pub struct JmapEmailGetOptions {
     pub max_body_value_bytes: u64,
 }
 
-/// Successful terminal output of [`JmapEmailGet`].
+/// Successful output of [`jmap_email_get`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailGetOutput {
     /// The fetched emails.
@@ -125,79 +84,46 @@ pub struct JmapEmailGetOutput {
     pub not_found: Vec<String>,
     /// The new server state after the call.
     pub new_state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Email/get` method.
-pub struct JmapEmailGet {
-    state: State,
-}
+/// Fetches emails by id (`Email/get`).
+pub async fn jmap_email_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    ids: Vec<String>,
+    opts: JmapEmailGetOptions,
+) -> Result<JmapEmailGetOutput, JmapEmailGetError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
 
-impl JmapEmailGet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        ids: Vec<String>,
-        opts: JmapEmailGetOptions,
-    ) -> Result<Self, JmapEmailGetError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let args = EmailGetArgs {
+        account_id,
+        ids,
+        properties: opts.properties,
+        fetch_text_body_values: opts.fetch_text_body_values,
+        fetch_html_body_values: opts.fetch_html_body_values,
+        max_body_value_bytes: opts.max_body_value_bytes,
+    };
 
-        let args = serde_json::to_value(EmailGetArgs {
-            account_id,
-            ids,
-            properties: opts.properties,
-            fetch_text_body_values: opts.fetch_text_body_values,
-            fetch_html_body_values: opts.fetch_html_body_values,
-            max_body_value_bytes: opts.max_body_value_bytes,
-        })
-        .map_err(JmapEmailGetError::SerializeArgs)?;
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    let request =
+        jmap_request_one("Email/get", using, &args).map_err(JmapEmailGetError::SerializeArgs)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add("Email/get", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
+    let get = jmap_get_send::<_, JmapGetItem<JmapEmail>>(io, http_auth, &session.api_url, &request);
 
-        let send = JmapSend::new(http_auth, api_url, request)?;
-        Ok(Self {
-            state: State::Get(JmapGet::from_send(send)),
-        })
-    }
-}
+    let JmapGetOutput {
+        list,
+        not_found,
+        state,
+    } = get.await?;
+    let (emails, unparsed) = split_unparsed(list);
 
-impl JmapCoroutine for JmapEmailGet {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailGetOutput, JmapEmailGetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Get(get) => {
-                let JmapGetOutput {
-                    list,
-                    not_found,
-                    state,
-                    keep_alive,
-                } = jmap_try!(get, arg);
-                let (list, unparsed) = split_unparsed(list);
-
-                JmapCoroutineState::Complete(Ok(JmapEmailGetOutput {
-                    emails: list,
-                    unparsed,
-                    not_found,
-                    new_state: state,
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Get(JmapGet<JmapGetItem<JmapEmail>>),
+    Ok(JmapEmailGetOutput {
+        emails,
+        unparsed,
+        not_found,
+        new_state: state,
+    })
 }
 
 #[derive(Serialize)]

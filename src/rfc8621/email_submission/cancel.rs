@@ -5,69 +5,33 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
-//! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email_submission::cancel::JmapEmailSubmissionCancel,
-//! };
+//! use io_jmap::client::{JmapClient, JmapClientStd};
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapEmailSubmissionCancel::new(&session, &auth, vec!["s1".into()]).unwrap();
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! let out = client.email_submission_cancel(vec!["s1".into()]).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("new state {}", out.new_state);
+//! println!("{} submissions canceled", out.updated.len());
 //! ```
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::Serialize;
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::JmapMethodError,
-        request::JmapBatch,
-        send::*,
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
     },
@@ -114,7 +78,9 @@ pub enum JmapEmailSubmissionCancelError {
     Method(#[from] JmapMethodError),
 }
 
-/// Successful terminal output of [`JmapEmailSubmissionCancel`].
+jmap_call_error!(JmapEmailSubmissionCancelError);
+
+/// Successful output of [`jmap_email_submission_cancel`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailSubmissionCancelOutput {
     /// The new server state after the call.
@@ -123,99 +89,48 @@ pub struct JmapEmailSubmissionCancelOutput {
     pub updated: BTreeMap<String, Option<JmapEmailSubmission>>,
     /// The failed updates, keyed by id.
     pub not_updated: BTreeMap<String, JmapEmailSubmissionSetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for canceling pending JMAP email submissions.
-pub struct JmapEmailSubmissionCancel {
-    state: State,
-}
+/// Cancels the pending email submissions of the given `ids`
+/// (`EmailSubmission/set` with `undoStatus: "canceled"`).
+pub async fn jmap_email_submission_cancel<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    ids: Vec<String>,
+) -> Result<JmapEmailSubmissionCancelOutput, JmapEmailSubmissionCancelError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
 
-impl JmapEmailSubmissionCancel {
-    /// `ids` is the list of submission IDs to cancel.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        ids: Vec<String>,
-    ) -> Result<Self, JmapEmailSubmissionCancelError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
-
-        let update = ids
-            .into_iter()
-            .map(|id| {
-                (
-                    id,
-                    JmapEmailSubmissionUpdate {
-                        undo_status: Some(JmapUndoStatus::Canceled),
-                    },
-                )
-            })
-            .collect();
-
-        let args = serde_json::to_value(CancelEmailSubmissionsArgs { account_id, update })
-            .map_err(JmapEmailSubmissionCancelError::SerializeArgs)?;
-
-        let mut batch = JmapBatch::new();
-        batch.add("EmailSubmission/set", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-            JMAP_SUBMISSION_CAPABILITY.into(),
-        ]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
+    let update = ids
+        .into_iter()
+        .map(|id| {
+            (
+                id,
+                JmapEmailSubmissionUpdate {
+                    undo_status: Some(JmapUndoStatus::Canceled),
+                },
+            )
         })
-    }
-}
+        .collect();
 
-impl JmapCoroutine for JmapEmailSubmissionCancel {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailSubmissionCancelOutput, JmapEmailSubmissionCancelError>;
+    let using = vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_MAIL_CAPABILITY.into(),
+        JMAP_SUBMISSION_CAPABILITY.into(),
+    ];
+    let args = CancelEmailSubmissionsArgs { account_id, update };
+    let request = jmap_request_one("EmailSubmission/set", using, &args)
+        .map_err(JmapEmailSubmissionCancelError::SerializeArgs)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let r: SetResponse<JmapEmailSubmission, JmapEmailSubmissionSetItemError> =
+        serde_json::from_str(args.get()).map_err(JmapEmailSubmissionCancelError::ParseResponse)?;
 
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapEmailSubmissionCancelError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<
-                    SetResponse<JmapEmailSubmission, JmapEmailSubmissionSetItemError>,
-                >(args.get())
-                {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapEmailSubmissionCancelOutput {
-                        new_state: r.new_state.unwrap_or_default(),
-                        updated: r.updated.unwrap_or_default(),
-                        not_updated: r.not_updated.unwrap_or_default(),
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapEmailSubmissionCancelError::ParseResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapEmailSubmissionCancelOutput {
+        new_state: r.new_state.unwrap_or_default(),
+        updated: r.updated.unwrap_or_default(),
+        not_updated: r.not_updated.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]

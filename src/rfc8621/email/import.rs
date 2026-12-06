@@ -5,35 +5,19 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     collections::BTreeMap,
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email::import::{JmapEmailImport, JmapEmailImportArgs},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::email::import::JmapEmailImportArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
 //! let mut emails = BTreeMap::new();
 //! emails.insert(
 //!     "c1".to_string(),
@@ -44,42 +28,27 @@
 //!         received_at: None,
 //!     },
 //! );
-//! let mut coroutine = JmapEmailImport::new(&session, &auth, emails).unwrap();
-//! let mut arg = None;
+//! let out = client.email_import(emails).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} created", out.created.len());
+//! println!("{} imported", out.created.len());
 //! ```
 
 use core::fmt;
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::{JmapMethodError, write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
     },
@@ -221,7 +190,9 @@ pub enum JmapEmailImportError {
     Method(#[from] JmapMethodError),
 }
 
-/// Successful terminal output of [`JmapEmailImport`].
+jmap_call_error!(JmapEmailImportError);
+
+/// Successful output of [`jmap_email_import`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailImportOutput {
     /// The new server state after the call.
@@ -230,85 +201,32 @@ pub struct JmapEmailImportOutput {
     pub created: BTreeMap<String, JmapEmail>,
     /// The failed imports, keyed by client id.
     pub not_created: BTreeMap<String, JmapEmailImportItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Email/import` method.
-pub struct JmapEmailImport {
-    state: State,
-}
+/// Imports uploaded RFC 5322 messages into mailboxes (`Email/import`).
+///
+/// `emails` maps client-assigned IDs to [`JmapEmailImportArgs`] descriptors.
+pub async fn jmap_email_import<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    emails: BTreeMap<String, JmapEmailImportArgs>,
+) -> Result<JmapEmailImportOutput, JmapEmailImportError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
+    let args = EmailImportArgs { account_id, emails };
 
-impl JmapEmailImport {
-    /// `emails` maps client-assigned IDs to [`JmapEmailImportArgs`] descriptors.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        emails: BTreeMap<String, JmapEmailImportArgs>,
-    ) -> Result<Self, JmapEmailImportError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    let request = jmap_request_one("Email/import", using, &args)
+        .map_err(JmapEmailImportError::SerializeArgs)?;
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let response: SetResponse<JmapEmail, JmapEmailImportItemError> =
+        serde_json::from_str(args.get()).map_err(JmapEmailImportError::ParseResponse)?;
 
-        let args = serde_json::to_value(EmailImportArgs { account_id, emails })
-            .map_err(JmapEmailImportError::SerializeArgs)?;
-
-        let mut batch = JmapBatch::new();
-        batch.add("Email/import", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapEmailImport {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailImportOutput, JmapEmailImportError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapEmailImportError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<SetResponse<JmapEmail, JmapEmailImportItemError>>(
-                    args.get(),
-                ) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapEmailImportOutput {
-                        new_state: r.new_state.unwrap_or_default(),
-                        created: r.created.unwrap_or_default(),
-                        not_created: r.not_created.unwrap_or_default(),
-                        keep_alive,
-                    })),
-                    Err(err) => {
-                        JmapCoroutineState::Complete(Err(JmapEmailImportError::ParseResponse(err)))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapEmailImportOutput {
+        new_state: response.new_state.unwrap_or_default(),
+        created: response.created.unwrap_or_default(),
+        not_created: response.not_created.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]
@@ -320,9 +238,13 @@ struct EmailImportArgs {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString};
+    use alloc::{string::ToString, vec};
 
-    use super::*;
+    use io_http::coroutine::Http;
+
+    use crate::{rfc8621::email::import::*, script::*};
+
+    const IO: Io<Http> = Io::new();
 
     /// Runs one `Email/import` of `m0` against the response `body`.
     fn import(body: &[u8]) -> JmapEmailImportOutput {
@@ -345,29 +267,12 @@ mod tests {
             received_at: None,
         };
         let emails = BTreeMap::from([("m0".to_string(), import)]);
-        let mut coroutine =
-            JmapEmailImport::new(&session, &SecretString::from("Bearer t"), emails).unwrap();
+        let auth = SecretString::from("Bearer t");
+        let coroutine = jmap_email_import(IO, &session, &auth, emails);
 
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
-
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_))
-        ));
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsRead)
-        ));
-        let JmapCoroutineState::Complete(Ok(out)) = coroutine.resume(Some(&reply)) else {
-            panic!("the import did not complete");
-        };
-
-        out
+        script(coroutine, vec![ok(body)])
+            .output
+            .expect("the import did not complete")
     }
 
     /// Fastmail answers `notCreated: null` when every import landed, which

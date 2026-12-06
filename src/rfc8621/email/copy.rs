@@ -4,35 +4,19 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     collections::BTreeMap,
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email::copy::{JmapEmailCopy, JmapEmailCopyArgs},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::email::copy::JmapEmailCopyArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
 //! let mut create = BTreeMap::new();
 //! create.insert(
 //!     "c1".to_string(),
@@ -43,42 +27,27 @@
 //!         received_at: None,
 //!     },
 //! );
-//! let mut coroutine = JmapEmailCopy::new(&session, &auth, "from", create).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let out = client.email_copy("from", create).unwrap();
 //!
 //! println!("{} created", out.created.len());
 //! ```
 
 use core::fmt;
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::{JmapMethodError, write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
     },
@@ -214,7 +183,9 @@ pub enum JmapEmailCopyError {
     Method(#[from] JmapMethodError),
 }
 
-/// Successful terminal output of [`JmapEmailCopy`].
+jmap_call_error!(JmapEmailCopyError);
+
+/// Successful output of [`jmap_email_copy`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailCopyOutput {
     /// The new server state after the call.
@@ -223,88 +194,37 @@ pub struct JmapEmailCopyOutput {
     pub created: BTreeMap<String, JmapEmail>,
     /// The failed copies, keyed by client id.
     pub not_created: BTreeMap<String, JmapEmailCopyItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Email/copy` method.
-pub struct JmapEmailCopy {
-    state: State,
-}
+/// Copies emails from the account `from_account_id` into the session
+/// account (`Email/copy`).
+pub async fn jmap_email_copy<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    from_account_id: impl Into<String>,
+    emails: BTreeMap<String, JmapEmailCopyArgs>,
+) -> Result<JmapEmailCopyOutput, JmapEmailCopyError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
 
-impl JmapEmailCopy {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        from_account_id: impl Into<String>,
-        emails: BTreeMap<String, JmapEmailCopyArgs>,
-    ) -> Result<Self, JmapEmailCopyError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let args = EmailCopyArgs {
+        from_account_id: from_account_id.into(),
+        account_id,
+        create: emails,
+    };
 
-        let args = serde_json::to_value(EmailCopyArgs {
-            from_account_id: from_account_id.into(),
-            account_id,
-            create: emails,
-        })
-        .map_err(JmapEmailCopyError::SerializeArgs)?;
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    let request =
+        jmap_request_one("Email/copy", using, &args).map_err(JmapEmailCopyError::SerializeArgs)?;
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let response: SetResponse<JmapEmail, JmapEmailCopyItemError> =
+        serde_json::from_str(args.get()).map_err(JmapEmailCopyError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add("Email/copy", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapEmailCopy {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailCopyOutput, JmapEmailCopyError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(JmapEmailCopyError::MissingResponse));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<SetResponse<JmapEmail, JmapEmailCopyItemError>>(
-                    args.get(),
-                ) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapEmailCopyOutput {
-                        new_state: r.new_state.unwrap_or_default(),
-                        created: r.created.unwrap_or_default(),
-                        not_created: r.not_created.unwrap_or_default(),
-                        keep_alive,
-                    })),
-                    Err(err) => {
-                        JmapCoroutineState::Complete(Err(JmapEmailCopyError::ParseResponse(err)))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapEmailCopyOutput {
+        new_state: response.new_state.unwrap_or_default(),
+        created: response.created.unwrap_or_default(),
+        not_created: response.not_created.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]

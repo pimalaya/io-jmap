@@ -4,13 +4,76 @@
 
 //! # io-jmap
 //!
-//! I/O-free JMAP client coroutines built on io-http: every network
-//! exchange is a resumable state machine emitting read and write
-//! requests instead of performing I/O itself. The caller owns the
-//! socket and pumps the coroutine with the bytes it read, whatever the
-//! runtime (blocking, async, in-memory tests). The `std` feature ships
-//! a ready-made std-blocking pump for callers who just want a working
-//! client.
+//! I/O-free JMAP client coroutines on [io-free](io_free): every method is
+//! a plain `async fn` asking io-http's HTTP requests of its host instead
+//! of performing I/O itself. A method call asks one `HttpSend` (the
+//! request and the network profile it connects with go up, an owned
+//! response comes back); the Event Source asks the streaming requests
+//! (`HttpStreamOpen`, `HttpStreamRead`, `HttpStreamClose`). Who answers
+//! them is the application's choice: io-http's layer over io-free's
+//! network requests, one connection per origin, or an HTTP stack of its
+//! own. The `std` feature ships a ready-made blocking client for callers
+//! who just want a working one.
+//!
+//! A host answering `HttpSend` itself matches it in its own loop:
+//!
+//! ```rust
+//! use std::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_http::{
+//!     coroutine::{Http, HttpOutput, HttpYield},
+//!     rfc9110::{response::HttpResponse, status::HttpStatusCode},
+//! };
+//! use io_jmap::rfc8620::session_get::jmap_session_get;
+//! use secrecy::SecretString;
+//! use url::Url;
+//!
+//! let body = br#"{
+//!     "username": "alice", "accounts": {}, "primaryAccounts": {},
+//!     "capabilities": {}, "apiUrl": "https://example.com/jmap/",
+//!     "downloadUrl": "", "uploadUrl": "", "eventSourceUrl": "", "state": "s1"
+//! }"#;
+//!
+//! let url = Url::parse("https://example.com/").unwrap();
+//! let auth = SecretString::from("Bearer xyz");
+//! let coroutine = pin!(jmap_session_get(Io::<Http>::new(), &auth, &url));
+//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+//!
+//! let session = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request: HttpYield::Send(params),
+//!             answer,
+//!         } => {
+//!             assert_eq!(params.request.url.path(), "/.well-known/jmap");
+//!
+//!             let response = HttpResponse {
+//!                 status: HttpStatusCode(200),
+//!                 version: "HTTP/1.1".into(),
+//!                 headers: Vec::new(),
+//!                 body: body.to_vec(),
+//!             };
+//!
+//!             answer.reply(HttpOutput::Send(Ok(response)));
+//!         }
+//!         PumpState::Yielded { .. } => unreachable!("no stream asked"),
+//!         PumpState::Complete(session) => break session.unwrap(),
+//!     }
+//! };
+//!
+//! assert_eq!(session.username, "alice");
+//! ```
+//!
+//! Every request goes up with the default network profile: a host serving
+//! several backends, each with its own network settings, sets the profile
+//! of the backend whose coroutine it runs on each request it answers. A
+//! redirect comes back as its 3xx response: the session discovery follows
+//! one that stays on its origin, every other coroutine fails on it.
 //!
 //! ## Features
 //!
@@ -18,9 +81,9 @@
 //! and the data types) is always compiled, and so are the `ical` and
 //! `vcard` conversions under their own feature. `client`, on by default,
 //! adds the coroutines, the `Foo/set` patches built from a conversion,
-//! and io-http, log and secrecy. `std` adds the blocking client, and
-//! each TLS feature (`rustls-ring` by default, `rustls-aws`,
-//! `native-tls`) its connector.
+//! and io-free, io-http, log and secrecy. `std`, on by default, adds the
+//! blocking client on pimalaya-stream's network host; it picks no TLS
+//! provider, the application enables one on pimalaya-stream.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -38,35 +101,37 @@
 //! generic core coroutines with the mail capability and its own data
 //! types. [`rfc9610`] covers JMAP for Contacts: AddressBook and
 //! ContactCard, its JSContact payload kept as raw JSON. [`calendars`]
-//! covers JMAP for Calendars: Calendar, read only, and CalendarEvent,
-//! read and written, its JSCalendar payload kept the same way.
+//! covers JMAP for Calendars: Calendar and CalendarEvent, read and
+//! written, its JSCalendar payload kept the same way.
 //!
 //! Two optional features convert those payloads, the way the vendor
 //! crates convert theirs: `vcard` converts a ContactCard to and from
 //! vCard (RFC 9555), and `ical` an iCalendar object to a CalendarEvent,
 //! taking it already parsed so the caller bounds untrusted input.
 //!
-//! Two modules span the RFC modules and therefore live at the crate
-//! root: [`coroutine`] (`client` feature) defines the coroutine
-//! contract every state machine implements, and the optional [`client`]
-//! module (`std` feature) is the std-blocking pump: a light client
-//! wrapping any stream you opened yourself, or a full client opening the
-//! TCP/TLS connection itself when one of the TLS features is enabled.
+//! The optional [`client`] module (`std` feature) spans the RFC modules
+//! and therefore lives at the crate root: the [`JmapClient`] and
+//! [`JmapClientAsync`] trait pair, every method a default over one `run`
+//! an application implements on its own host, and [`JmapClientStd`], the
+//! blocking implementation over io-http's layer.
 //!
-//! ## The coroutine contract
+//! [`JmapClient`]: client::JmapClient
+//! [`JmapClientAsync`]: client::JmapClientAsync
+//! [`JmapClientStd`]: client::JmapClientStd
 //!
-//! Every coroutine implements [`coroutine::JmapCoroutine`]: a resume
-//! method taking the bytes read since the last step and returning
-//! either an intermediate yield or a terminal completion. Standard
-//! coroutines yield the shared read/write requests of
-//! [`coroutine::JmapYield`]; richer coroutines declare their own yield
-//! type, like the redirect-aware session and blob coroutines surfacing
-//! 3xx responses to the caller instead of following them, or the
-//! streaming Event Source coroutine yielding one push frame at a
-//! time. Completion carries a per-coroutine output or error; the
-//! [`jmap_try`] macro chains an inner coroutine step inside an outer
-//! resume, re-yielding and short-circuiting like the question mark
-//! operator.
+//! ## The coroutines
+//!
+//! Every coroutine is an `async fn` bounded by the requests it asks
+//! (`Yields<HttpSend>` for a method call, io-http's `HttpStreamIo` for the
+//! Event Source), so it runs over any vocabulary holding them: io-http's
+//! `Http` for a host speaking HTTP only, or an application's own. Every
+//! method call goes through [`jmap_send`], which posts the request and
+//! reads the response; the generic `Foo/get`, `Foo/set`, `Foo/changes`,
+//! `Foo/query` and `Foo/queryChanges` coroutines decode it, and the
+//! per-type coroutines of [`rfc8621`], [`rfc9610`] and [`calendars`] wrap
+//! them with their capability and their own types.
+//!
+//! [`jmap_send`]: rfc8620::send::jmap_send
 //!
 //! ## Conventions
 //!
@@ -83,8 +148,8 @@ extern crate std;
 pub mod calendars;
 #[cfg(feature = "std")]
 pub mod client;
-#[cfg(feature = "client")]
-pub mod coroutine;
 pub mod rfc8620;
 pub mod rfc8621;
 pub mod rfc9610;
+#[cfg(all(test, feature = "client"))]
+mod script;

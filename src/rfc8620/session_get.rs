@@ -1,184 +1,141 @@
-//! JMAP session discovery coroutine (RFC 8620 §2): GETs either
-//! `/.well-known/jmap` (for a base URL) or the supplied URL directly, returning
-//! the parsed [`JmapSession`].
+//! JMAP session discovery coroutine (RFC 8620 §2): [`jmap_session_get`] GETs
+//! either `/.well-known/jmap` (for a base URL) or the supplied URL directly,
+//! returning the parsed [`JmapSession`].
+//!
+//! A redirect keeping the scheme, host and port is followed, with the same
+//! credential, [`JMAP_SESSION_MAX_REDIRECTS`] times at most; any other
+//! fails with [`JmapSessionGetError::UnexpectedRedirect`], the credential
+//! never sent to another origin.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
-//! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState},
-//!     rfc8620::{coroutine::JmapRedirectYield, session_get::JmapSessionGet},
-//! };
+//! use io_jmap::client::{JmapClient, JmapClientStd};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//!
-//! let mut buf = [0u8; 4096];
-//!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine = JmapSessionGet::new(&auth, &url);
-//! let mut arg = None;
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::new(auth, opts);
+//! let session = client.session_get(&url).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapRedirectYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapRedirectYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Yielded(JmapRedirectYield::WantsRedirect { .. }) => {
-//!             unimplemented!("open a new connection and start over");
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{:?}", out.session);
+//! println!("{session:?}");
 //! ```
 
+use core::fmt;
+
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc9110::request::HttpRequest,
-    rfc9112::send::{Http11Send, Http11SendError},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    rfc9110::{request::HttpRequest, send::HttpRedirect},
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc8620::{coroutine::JmapRedirectYield, session::JmapSession},
-};
+use crate::rfc8620::{JmapUrlLog, session::JmapSession};
+
+/// How many redirects [`jmap_session_get`] follows.
+pub const JMAP_SESSION_MAX_REDIRECTS: usize = 5;
 
 /// Failure causes during the JMAP session-get flow.
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum JmapSessionGetError {
     /// The server answered with a non-2xx status.
     #[error("JMAP session-get failed: HTTP {0}")]
     HttpStatus(u16),
-    /// The session advertises no primary mail account.
-    #[error("JMAP session-get failed: no primary account for the mail capability")]
-    NoPrimaryMailAccount,
-    /// The inner HTTP/1.1 send coroutine failed.
+    /// The server redirected to another origin, or past
+    /// [`JMAP_SESSION_MAX_REDIRECTS`]: this URL is the redirect not
+    /// followed.
+    #[error("JMAP session-get failed: unexpected redirect to {}", JmapUrlLog(.0.as_str()))]
+    UnexpectedRedirect(Url),
+    /// The HTTP exchange failed.
     #[error("JMAP session-get failed: {0}")]
-    Send(#[from] Http11SendError),
+    Send(#[from] HttpSendError),
     /// The session object could not be parsed.
     #[error("JMAP session-get failed: parse session: {0}")]
     ParseSession(#[source] serde_json::Error),
 }
 
-/// Successful terminal output of [`JmapSessionGet`].
-#[derive(Clone, Debug)]
-pub struct JmapSessionGetOutput {
-    /// The discovered session object.
-    pub session: JmapSession,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
+impl fmt::Debug for JmapSessionGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => f.debug_tuple("HttpStatus").field(status).finish(),
+            Self::UnexpectedRedirect(url) => f
+                .debug_tuple("UnexpectedRedirect")
+                .field(&JmapUrlLog(url.as_str()))
+                .finish(),
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+            Self::ParseSession(err) => f.debug_tuple("ParseSession").field(err).finish(),
+        }
+    }
 }
 
-/// I/O-free coroutine to fetch a JMAP session (RFC 8620 §2).
+/// Fetches the JMAP session (RFC 8620 §2).
 ///
-/// If `url` has a non-root path (e.g.
-/// `https://api.fastmail.com/jmap/session/`), GETs that path directly
-/// as the session endpoint. Otherwise GETs `/.well-known/jmap` for
-/// automatic discovery.
-///
-/// When the server responds with a 3xx redirect, the coroutine yields
-/// [`JmapRedirectYield::WantsRedirect`]. The caller is responsible for
-/// opening a new connection and retrying with a new coroutine.
-pub struct JmapSessionGet {
-    state: State,
-}
+/// `url` is either a base URL for discovery (`https://mail.example.com`,
+/// triggering `GET /.well-known/jmap`) or a direct session endpoint
+/// (`https://api.example.com/jmap/session/`, used as-is).
+pub async fn jmap_session_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    url: &Url,
+) -> Result<JmapSession, JmapSessionGetError> {
+    let mut session_url = match url.path() {
+        "" | "/" => {
+            let mut url = url.clone();
+            url.set_path("/.well-known/jmap");
+            url
+        }
+        _ => url.clone(),
+    };
 
-impl JmapSessionGet {
-    /// `url` is either a base URL for discovery (`https://mail.example.com`,
-    /// triggering `GET /.well-known/jmap`) or a direct session endpoint
-    /// (`https://api.example.com/jmap/session/`, used as-is).
-    pub fn new(http_auth: &SecretString, url: &Url) -> Self {
-        let session_url = match url.path() {
-            "" | "/" => {
-                let mut u = url.clone();
-                u.set_path("/.well-known/jmap");
-                u
-            }
-            _ => url.clone(),
-        };
+    let mut redirects = 0;
 
-        debug!("prepare session fetch request");
-        trace!(
-            "session url: {}://{}{}",
-            session_url.scheme(),
-            session_url.host_str().unwrap_or_default(),
-            session_url.path(),
-        );
+    loop {
+        debug!("fetch JMAP session");
+        trace!("session url: {}", JmapUrlLog(session_url.as_str()));
 
-        let http_request = HttpRequest::get(session_url)
+        let request = HttpRequest::get(session_url.clone())
             .header("Accept", "application/json")
             .header("Authorization", http_auth.expose_secret());
 
-        Self {
-            state: State::Send(Http11Send::new(http_request)),
+        let response = http_send(io, HttpSendParams::new(request)).await?;
+
+        if let Some(redirect) = HttpRedirect::from_response(&session_url, &response) {
+            if !redirect.same_origin || redirects == JMAP_SESSION_MAX_REDIRECTS {
+                return Err(JmapSessionGetError::UnexpectedRedirect(redirect.url));
+            }
+
+            redirects += 1;
+            session_url = redirect.url;
+            continue;
         }
-    }
-}
 
-impl JmapCoroutine for JmapSessionGet {
-    type Yield = JmapRedirectYield;
-    type Return = Result<JmapSessionGetOutput, JmapSessionGetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => match send.resume(arg) {
-                HttpCoroutineState::Yielded(y) => JmapCoroutineState::Yielded(y.into()),
-                HttpCoroutineState::Complete(Err(err)) => {
-                    JmapCoroutineState::Complete(Err(err.into()))
-                }
-                HttpCoroutineState::Complete(Ok(out)) => {
-                    if !out.response.status.is_success() {
-                        let err = JmapSessionGetError::HttpStatus(*out.response.status);
-                        return JmapCoroutineState::Complete(Err(err));
-                    }
-
-                    match serde_json::from_slice::<JmapSession>(&out.response.body) {
-                        Ok(session) => JmapCoroutineState::Complete(Ok(JmapSessionGetOutput {
-                            session,
-                            keep_alive: out.keep_alive,
-                        })),
-                        Err(err) => JmapCoroutineState::Complete(Err(
-                            JmapSessionGetError::ParseSession(err),
-                        )),
-                    }
-                }
-            },
+        if !response.status.is_success() {
+            return Err(JmapSessionGetError::HttpStatus(*response.status));
         }
-    }
-}
 
-enum State {
-    Send(Http11Send),
+        return serde_json::from_slice(&response.body).map_err(JmapSessionGetError::ParseSession);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, vec::Vec};
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
 
-    use crate::rfc8620::session_get::*;
+    use io_http::coroutine::{Http, HttpOutput};
 
-    fn make_auth() -> SecretString {
-        SecretString::from("Bearer test")
-    }
+    use crate::{rfc8620::session_get::*, script::*};
+
+    const IO: Io<Http> = Io::new();
 
     fn make_url() -> Url {
         "https://api.example.com/".parse().unwrap()
@@ -198,109 +155,131 @@ mod tests {
         }"#
     }
 
+    fn session_get(
+        url: &Url,
+        replies: Vec<HttpOutput<'static>>,
+    ) -> Run<Result<JmapSession, JmapSessionGetError>> {
+        let auth = SecretString::from("Bearer test");
+        script(jmap_session_get(IO, &auth, url), replies)
+    }
+
+    fn run(reply: HttpOutput<'static>) -> Result<JmapSession, JmapSessionGetError> {
+        session_get(&make_url(), vec![reply]).output
+    }
+
+    fn paths(run: &Run<Result<JmapSession, JmapSessionGetError>>) -> Vec<String> {
+        let requests = run.requests();
+        let paths = requests.iter().map(|request| {
+            assert_eq!(request.method, "GET");
+            format!("{}{}", request.url.host_str().unwrap(), request.url.path())
+        });
+        paths.collect()
+    }
+
+    fn redirect(location: &str) -> HttpOutput<'static> {
+        send_with(301, &[("Location", location)])
+    }
+
     #[test]
     fn success_returns_ok() {
-        let mut cor = JmapSessionGet::new(&make_auth(), &make_url());
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let body = session_json();
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        );
-        let mut bytes = reply.into_bytes();
-        bytes.extend_from_slice(body);
-        let out = expect_complete_ok(&mut cor, &bytes);
-        assert_eq!(out.session.username, "alice");
+        let session = run(ok(session_json())).unwrap();
+        assert_eq!(session.username, "alice");
     }
 
     #[test]
     fn http_error_returns_status() {
-        let mut cor = JmapSessionGet::new(&make_auth(), &make_url());
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
-        let err = expect_complete_err(&mut cor, reply);
+        let err = run(send(401, b"")).unwrap_err();
         assert!(matches!(err, JmapSessionGetError::HttpStatus(401)));
     }
 
     #[test]
     fn redirect_yields_redirect() {
-        let mut cor = JmapSessionGet::new(&make_auth(), &make_url());
+        let location = "https://api2.example.com/.well-known/jmap";
+        let err = run(redirect(location)).unwrap_err();
 
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://api2.example.com/.well-known/jmap\r\nContent-Length: 0\r\n\r\n";
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsRedirect { url, .. }) => {
+        match err {
+            JmapSessionGetError::UnexpectedRedirect(url) => {
                 assert_eq!(url.host_str(), Some("api2.example.com"));
             }
-            state => panic!("expected WantsRedirect, got {state:?}"),
+            err => panic!("expected UnexpectedRedirect, got {err:?}"),
         }
     }
 
     #[test]
     fn invalid_json_returns_parse_error() {
-        let mut cor = JmapSessionGet::new(&make_auth(), &make_url());
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let body = b"{not json";
-        let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-        let mut bytes = reply.into_bytes();
-        bytes.extend_from_slice(body);
-        let err = expect_complete_err(&mut cor, &bytes);
+        let err = run(ok(b"{not json")).unwrap_err();
         assert!(matches!(err, JmapSessionGetError::ParseSession(_)));
     }
 
     #[test]
     fn uses_well_known_path_for_base_url() {
-        let mut cor = JmapSessionGet::new(&make_auth(), &make_url());
-        let bytes = expect_wants_write(&mut cor, None);
-        let req = core::str::from_utf8(&bytes).expect("utf8 request");
-        assert!(req.contains("/.well-known/jmap"));
+        let run = session_get(&make_url(), vec![ok(session_json())]);
+        assert!(run.wire().contains("/.well-known/jmap"));
     }
 
     #[test]
     fn request_host_keeps_the_port() {
         let url = "https://api.example.com:8443/".parse().unwrap();
-        let mut cor = JmapSessionGet::new(&make_auth(), &url);
-        let bytes = expect_wants_write(&mut cor, None);
-        let req = core::str::from_utf8(&bytes).unwrap().to_ascii_lowercase();
+        let run = session_get(&url, vec![ok(session_json())]);
+        let req = run.wire().to_ascii_lowercase();
         assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
     }
 
-    fn expect_wants_write(cor: &mut JmapSessionGet, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
+    #[test]
+    fn same_origin_redirect_is_followed_with_the_credential() {
+        let replies = vec![redirect("/jmap/session"), ok(session_json())];
+        let run = session_get(&make_url(), replies);
+
+        assert_eq!(run.output.as_ref().unwrap().username, "alice");
+        assert_eq!(
+            paths(&run),
+            [
+                "api.example.com/.well-known/jmap",
+                "api.example.com/jmap/session"
+            ]
+        );
+
+        for request in run.requests() {
+            let auth = request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Authorization");
+            assert_eq!(auth.map(|(_, value)| value.as_str()), Some("Bearer test"));
         }
     }
 
-    fn expect_wants_read(cor: &mut JmapSessionGet) {
-        match cor.resume(None) {
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
+    #[test]
+    fn sixth_redirect_is_refused() {
+        let replies = (0..6).map(|_| redirect("/jmap/session")).collect();
+        let run = session_get(&make_url(), replies);
+
+        assert!(matches!(
+            run.output,
+            Err(JmapSessionGetError::UnexpectedRedirect(_))
+        ));
+        assert_eq!(run.requests().len(), 6);
     }
 
-    fn expect_complete_ok(cor: &mut JmapSessionGet, reply: &[u8]) -> JmapSessionGetOutput {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
+    /// The redirect not followed keeps the userinfo of the URL it came
+    /// from, which the message leaves out, with the query.
+    #[test]
+    fn redirect_error_keeps_no_userinfo() {
+        let url = "https://alice:hunter2@api.example.com/".parse().unwrap();
+        let replies = (0..6)
+            .map(|_| redirect("/jmap/session?token=s3cr3t"))
+            .collect();
+        let err = session_get(&url, replies).output.unwrap_err();
+        let message = err.to_string();
 
-    fn expect_complete_err(cor: &mut JmapSessionGet, reply: &[u8]) -> JmapSessionGetError {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
+
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(
+            matches!(&err, JmapSessionGetError::UnexpectedRedirect(url) if url.password() == Some("hunter2")),
+            "{err:?}"
+        );
     }
 }

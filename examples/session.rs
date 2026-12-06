@@ -1,8 +1,8 @@
 //! Resolve a JMAP session via the std-blocking [`JmapClientStd`].
 //!
-//! Requires one of the TLS feature flags (`rustls-ring`, `rustls-aws` or
-//! `native-tls`) so the client can open `https://` URLs end-to-end via
-//! [`pimalaya_stream`].
+//! The example takes its TLS provider from the dev-dependency on
+//! pimalaya-stream (`rustls-ring`): an application enables one on
+//! pimalaya-stream itself.
 //!
 //! # Usage
 //!
@@ -14,7 +14,7 @@
 
 use std::env;
 
-use io_jmap::client::JmapClientStd;
+use io_jmap::client::{JmapClient, JmapClientStd};
 use secrecy::SecretString;
 use url::Url;
 
@@ -28,8 +28,8 @@ fn main() {
 
     let http_auth = SecretString::from(env::var("JMAP_TOKEN").expect("JMAP_TOKEN env var"));
 
-    let mut client = JmapClientStd::connect(&url, http_auth, Default::default()).unwrap();
-    let session = client.session_get(&url).unwrap();
+    let client = JmapClientStd::connect(&url, http_auth, Default::default()).unwrap();
+    let session = client.session().unwrap();
 
     println!("username: {}", session.username);
     println!("api url:  {}", session.api_url);

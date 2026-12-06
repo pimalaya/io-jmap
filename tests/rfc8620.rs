@@ -1,17 +1,22 @@
 //! Tests for RFC 8620: JSON Meta Application Protocol.
 //!
-//! All tests resume JMAP coroutines against pre-crafted in-memory HTTP
-//! response buffers. No network connection is made.
+//! All tests run JMAP coroutines against canned HTTP responses. No
+//! network connection is made.
 
-use io_jmap::{
-    coroutine::*,
-    rfc8620::{
-        coroutine::JmapRedirectYield,
-        session_get::{JmapSessionGet, JmapSessionGetError, JmapSessionGetOutput},
-    },
+mod script;
+
+use io_free::io::Io;
+use io_http::coroutine::{Http, HttpOutput};
+use io_jmap::rfc8620::{
+    session::JmapSession,
+    session_get::{JmapSessionGetError, jmap_session_get},
 };
 use secrecy::SecretString;
 use url::Url;
+
+use crate::script::*;
+
+const IO: Io<Http> = Io::new();
 
 const SESSION_JSON: &[u8] = br#"{
   "username": "user@example.com",
@@ -37,86 +42,44 @@ const SESSION_JSON: &[u8] = br#"{
   "state": "s1"
 }"#;
 
-fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
-    let mut response = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    response.extend_from_slice(body);
-    response
-}
-
-fn run_session_get(
-    http_response_bytes: &[u8],
-) -> JmapCoroutineState<JmapRedirectYield, Result<JmapSessionGetOutput, JmapSessionGetError>> {
+fn run_session_get(reply: HttpOutput<'static>) -> Result<JmapSession, JmapSessionGetError> {
     let token = SecretString::from("Bearer test-token");
     let url = Url::parse("http://example.com/jmap/session/").unwrap();
-    let mut coroutine = JmapSessionGet::new(&token, &url);
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsWrite(_)) => arg = None,
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsRead) => {
-                arg = Some(http_response_bytes)
-            }
-            any => return any,
-        }
-    }
+    run(jmap_session_get(IO, &token, &url), reply)
 }
 
 #[test]
 fn session_get_200() {
-    let response = http_response("200 OK", SESSION_JSON);
+    let session = run_session_get(send(200, SESSION_JSON)).unwrap();
 
-    match run_session_get(&response) {
-        JmapCoroutineState::Complete(Ok(JmapSessionGetOutput { session, .. })) => {
-            assert_eq!(session.username, "user@example.com");
-            assert_eq!(
-                session.primary_account_id_for("urn:ietf:params:jmap:mail"),
-                "acc1"
-            );
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
+    assert_eq!(session.username, "user@example.com");
+    assert_eq!(
+        session.primary_account_id_for("urn:ietf:params:jmap:mail"),
+        "acc1"
+    );
 }
 
 #[test]
 fn session_get_401() {
-    let response = http_response("401 Unauthorized", b"{}");
-
-    match run_session_get(&response) {
-        JmapCoroutineState::Complete(Err(err)) => {
-            assert!(err.to_string().contains("401"));
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
+    let err = run_session_get(send(401, b"{}")).unwrap_err();
+    assert!(err.to_string().contains("401"));
 }
 
 #[test]
 fn session_get_invalid_json() {
-    let response = http_response("200 OK", b"not-json");
-
-    match run_session_get(&response) {
-        JmapCoroutineState::Complete(Err(_)) => {}
-        other => panic!("expected parse error, got: {other:?}"),
-    }
+    let err = run_session_get(send(200, b"not-json")).unwrap_err();
+    assert!(matches!(err, JmapSessionGetError::ParseSession(_)));
 }
 
+/// A redirect to another origin is not followed: the credential would go
+/// there.
 #[test]
 fn session_get_redirect() {
     let location = "http://api.example.com/jmap/session/";
-    let body = b"Moved";
-    let mut full = format!(
-        "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    full.extend_from_slice(body);
+    let reply = send_with(301, &[("Location", location)]);
 
-    match run_session_get(&full) {
-        JmapCoroutineState::Yielded(JmapRedirectYield::WantsRedirect { url, .. }) => {
+    match run_session_get(reply) {
+        Err(JmapSessionGetError::UnexpectedRedirect(url)) => {
             assert_eq!(url.as_str(), location);
         }
         other => panic!("unexpected result: {other:?}"),

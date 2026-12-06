@@ -2,11 +2,10 @@
 
 JMAP client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole JMAP logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole JMAP logic, asking [io-http](https://github.com/pimalaya/io-http)'s HTTP requests of their host, usable anywhere
+- High-level **blocking client**: io-http's layer over [pimalaya-stream](https://github.com/pimalaya/stream)'s network host, one connection per origin, behind the `JmapClient` and `JmapClientAsync` traits an application can implement on its own host
 
 ## Table of contents
 
@@ -22,20 +21,16 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std state machines, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: capabilities, session, request and error objects, data types.
-- **Session discovery**: resolves the JMAP session from a base URL or the well-known endpoint. The coroutine surfaces redirects to the caller; the blocking client follows the ones staying on the same origin and connection, and returns any other.
+- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn`s asking io-http's `HttpSend` and streaming requests, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: capabilities, session, request and error objects, data types.
+- **Session discovery**: resolves the JMAP session from a base URL or the well-known endpoint, following a redirect that stays on its origin (five at most) and returning any other.
 - **Core protocol**: batched method calls, generic get, set, query and changes flows, blob upload and download.
-- **Push notifications**: push subscription management and the streaming Event Source channel, yielding one state change per push frame with its event id, resumable through `Last-Event-ID`, with cooperative shutdown.
+- **Push notifications**: push subscription management and the streaming Event Source channel, read one state change at a time with its event id, resumable through `Last-Event-ID`.
 - **Mail**: mailboxes, emails, threads, identities, email submissions and vacation responses.
 - **Contacts**: address books and contact cards, the JSContact payload kept as raw JSON.
-- **Calendars**: calendars read, calendar events read and written, the JSCalendar payload kept as raw JSON and recurrence expanded by the server.
+- **Calendars**: calendars and calendar events read and written, the JSCalendar payload kept as raw JSON and recurrence expanded by the server.
 - **vCard conversion** of contact cards, both ways (requires `vcard` feature)
 - **iCalendar conversion** of calendar objects into calendar events (requires `ical` feature)
-- **Blocking client** wrapping any stream you opened yourself (requires `std` feature)
-- **Full client** with **TLS** support:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (requires `rustls-ring` feature, enabled by default)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (requires `rustls-aws` feature)
-  - [Native TLS](https://crates.io/crates/native-tls) (requires `native-tls` feature)
+- **Blocking client** keeping one connection per origin, a blob URL on another host included (requires `std` feature, enabled by default). It picks no TLS provider: the application enables one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O JMAP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-jmap/latest/features).

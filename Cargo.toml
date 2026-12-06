@@ -17,39 +17,34 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "rustls-ring"]
-client = ["dep:io-http", "io-http/client", "dep:log", "dep:secrecy"]
-std = ["client"]
-rustls-ring = ["std", "pimalaya-stream/rustls-ring", "dep:anyhow", "dep:pimalaya-stream"]
-rustls-aws = ["std", "pimalaya-stream/rustls-aws", "dep:anyhow", "dep:pimalaya-stream"]
-native-tls = ["std", "pimalaya-stream/native-tls", "dep:anyhow", "dep:pimalaya-stream"]
+default = ["client", "std"]
+client = ["dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:secrecy"]
+std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net"]
 schemars = ["dep:schemars"]
 ical = ["dep:ical-rs"]
 vcard = ["dep:vcard-rs"]
-vendored = ["pimalaya-stream?/vendored"]
 
 [[example]]
 name = "session"
 path = "examples/session.rs"
-required-features = ["rustls-ring"]
+required-features = ["std"]
 
 [[example]]
 name = "push_subscription"
 path = "examples/push_subscription.rs"
-required-features = ["rustls-ring"]
+required-features = ["std"]
 
 [dev-dependencies]
 env_logger = "0.11"
 ical-rs = { version = "0.7", default-features = false, features = ["jscalendar", "parser"] }
-rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
-rustls-platform-verifier = "0.7"
+pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"] }
 secrecy = { version = "0.10", default-features = false }
 serde_json = "1"
 url = { version = "2.5", default-features = false }
 
 [dependencies]
-anyhow = { version = "1", optional = true }
 ical-rs = { version = "0.7", default-features = false, features = ["jscalendar", "parser"], optional = true }
+io-free = { version = "0.1", default-features = false, optional = true }
 io-http = { version = "0.9", default-features = false, optional = true }
 log = { version = "0.4", default-features = false, optional = true }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
@@ -60,3 +55,8 @@ serde_json = { version = "1", default-features = false, features = ["alloc", "ra
 thiserror = { version = "2", default-features = false }
 url = { version = "2.5", default-features = false, features = ["serde"] }
 vcard-rs = { version = "0.6", default-features = false, features = ["jscontact", "parser"], optional = true }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
+pimalaya-stream = { git = "https://github.com/pimalaya/stream", branch = "coroutine-v2" }

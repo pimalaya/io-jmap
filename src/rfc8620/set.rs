@@ -1,11 +1,13 @@
-//! Generic JMAP `Foo/set` coroutine (RFC 8620 §5.3): wraps [`JmapSend`] with a
-//! single create/update/destroy batch and a typed response decoder.
+//! Generic JMAP `Foo/set` coroutine (RFC 8620 §5.3): [`jmap_set`] sends one
+//! create, update and destroy call and decodes its typed response.
 //!
 //! # Example
 //!
 //! ```rust,no_run
 //! use std::collections::BTreeMap;
-//! use io_jmap::rfc8620::set::{JmapSet, JmapSetOptions};
+//! use io_free::io::Io;
+//! use io_http::coroutine::Http;
+//! use io_jmap::rfc8620::set::{JmapSetOptions, jmap_set};
 //! use secrecy::SecretString;
 //! use serde::{Deserialize, Serialize};
 //! use url::Url;
@@ -20,31 +22,32 @@
 //! let mut create = BTreeMap::new();
 //! create.insert("c1".to_string(), MailboxCreate { name: "Inbox".into() });
 //!
-//! let coroutine = JmapSet::<Mailbox>::new::<_, Mailbox>(
+//! let coroutine = jmap_set::<_, Mailbox, _, Mailbox>(
+//!     Io::<Http>::new(),
 //!     "a1".into(),
 //!     &auth,
 //!     &api_url,
 //!     "Mailbox/set",
 //!     vec!["urn:ietf:params:jmap:mail".into()],
 //!     JmapSetOptions { create: Some(create), ..Default::default() },
-//! )
-//! .unwrap();
+//! );
 //! # let _ = coroutine;
 //! ```
 
-use core::marker::PhantomData;
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
-
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use thiserror::Error;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    jmap_try,
-    rfc8620::{error::JmapMethodError, request::JmapBatch, send::*},
+use crate::rfc8620::{
+    error::JmapMethodError,
+    request::JmapRequest,
+    send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
 };
 
 /// Failure causes during a JMAP `Foo/set` flow.
@@ -67,7 +70,7 @@ pub enum JmapSetError {
     Method(#[from] JmapMethodError),
 }
 
-/// Options for [`JmapSet::new`].
+/// Options for [`jmap_set`].
 #[derive(Clone, Debug)]
 pub struct JmapSetOptions<C: Serialize, U: Serialize> {
     /// Optimistic concurrency token: matched against the server's current
@@ -92,7 +95,9 @@ impl<C: Serialize, U: Serialize> Default for JmapSetOptions<C, U> {
     }
 }
 
-/// Successful terminal output of the [`JmapSet`] coroutine.
+jmap_call_error!(JmapSetError);
+
+/// Successful output of [`jmap_set`].
 #[derive(Clone, Debug)]
 pub struct JmapSetOutput<T> {
     /// The new server state after the call; empty when the server named
@@ -111,98 +116,58 @@ pub struct JmapSetOutput<T> {
     pub not_updated: BTreeMap<String, serde_json::Value>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, serde_json::Value>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// Generic I/O-free coroutine for the JMAP `Foo/set` method (RFC 8620 §5.3).
-pub struct JmapSet<T> {
-    state: State,
-    _phantom: PhantomData<T>,
+/// Sends a single-call `Foo/set` and decodes its response (RFC 8620 §5.3).
+pub async fn jmap_set<V, T, C, U>(
+    io: Io<V>,
+    account_id: String,
+    http_auth: &SecretString,
+    api_url: &Url,
+    method: impl Into<String>,
+    capabilities: Vec<String>,
+    opts: JmapSetOptions<C, U>,
+) -> Result<JmapSetOutput<T>, JmapSetError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+    C: Serialize,
+    U: Serialize,
+{
+    let args = SetArgs {
+        account_id,
+        if_in_state: opts.if_in_state,
+        create: opts.create,
+        update: opts.update,
+        destroy: opts.destroy,
+    };
+
+    let request =
+        jmap_request_one(method, capabilities, &args).map_err(JmapSetError::SerializeArgs)?;
+    jmap_set_send(io, http_auth, api_url, &request).await
 }
 
-impl<T: DeserializeOwned> JmapSet<T> {
-    /// Builds a single-call `Foo/set` batch and wraps it in [`JmapSend`].
-    pub fn new<C: Serialize, U: Serialize>(
-        account_id: String,
-        http_auth: &SecretString,
-        api_url: &Url,
-        method: impl Into<String>,
-        capabilities: Vec<String>,
-        opts: JmapSetOptions<C, U>,
-    ) -> Result<Self, JmapSetError> {
-        let args = serde_json::to_value(SetArgs {
-            account_id,
-            if_in_state: opts.if_in_state,
-            create: opts.create,
-            update: opts.update,
-            destroy: opts.destroy,
-        })
-        .map_err(JmapSetError::SerializeArgs)?;
+/// Sends a pre-built `request` and decodes its first method response as a
+/// `Foo/set` one.
+pub async fn jmap_set_send<V: Yields<HttpSend>, T: DeserializeOwned>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    api_url: &Url,
+    request: &JmapRequest,
+) -> Result<JmapSetOutput<T>, JmapSetError> {
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, api_url, request).await?;
+    let response: SetResponse<T> =
+        serde_json::from_str(args.get()).map_err(JmapSetError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add(method, args);
-
-        let request = batch.into_request(capabilities);
-        let send = JmapSend::new(http_auth, api_url, request)?;
-
-        Ok(Self {
-            state: State::Send(send),
-            _phantom: PhantomData,
-        })
-    }
-
-    /// Wraps a pre-built [`JmapSend`].
-    pub fn from_send(send: JmapSend) -> Self {
-        Self {
-            state: State::Send(send),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<T: DeserializeOwned> JmapCoroutine for JmapSet<T> {
-    type Yield = JmapYield;
-    type Return = Result<JmapSetOutput<T>, JmapSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(JmapSetError::MissingResponse));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<SetResponse<T>>(args.get()) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapSetOutput {
-                        new_state: r.new_state.unwrap_or_default(),
-                        created: r.created.unwrap_or_default(),
-                        updated: r.updated.unwrap_or_default(),
-                        destroyed: r.destroyed.unwrap_or_default(),
-                        not_created: r.not_created.unwrap_or_default(),
-                        not_updated: r.not_updated.unwrap_or_default(),
-                        not_destroyed: r.not_destroyed.unwrap_or_default(),
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(JmapSetError::ParseResponse(err))),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapSetOutput {
+        new_state: response.new_state.unwrap_or_default(),
+        created: response.created.unwrap_or_default(),
+        updated: response.updated.unwrap_or_default(),
+        destroyed: response.destroyed.unwrap_or_default(),
+        not_created: response.not_created.unwrap_or_default(),
+        not_updated: response.not_updated.unwrap_or_default(),
+        not_destroyed: response.not_destroyed.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]
@@ -224,8 +189,8 @@ struct SetArgs<C: Serialize, U: Serialize> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SetResponse<T, E = serde_json::Value> {
-    // NOTE: RFC 8620 §5.3 requires it, but a call that changed nothing
-    // may leave it out or answer `null`.
+    /// RFC 8620 §5.3 requires it, but a call that changed nothing
+    /// may leave it out or answer `null`.
     pub(crate) new_state: Option<String>,
     pub(crate) created: Option<BTreeMap<String, T>>,
     pub(crate) updated: Option<BTreeMap<String, Option<T>>>,
@@ -242,9 +207,13 @@ pub(crate) fn pointer(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString, vec};
+    use alloc::{string::ToString, vec};
 
-    use crate::rfc8620::set::*;
+    use io_http::coroutine::{Http, HttpOutput};
+
+    use crate::{rfc8620::set::*, script::*};
+
+    const IO: Io<Http> = Io::new();
 
     #[derive(Debug, Deserialize, Serialize, PartialEq)]
     struct Probe {
@@ -256,74 +225,49 @@ mod tests {
         name: String,
     }
 
-    fn make_auth() -> SecretString {
-        SecretString::from("Bearer test")
-    }
-
-    fn make_url() -> Url {
-        "https://api.example.com/jmap/".parse().unwrap()
-    }
-
-    fn make_set() -> JmapSet<Probe> {
+    fn run(reply: HttpOutput<'static>) -> Result<JmapSetOutput<Probe>, JmapSetError> {
+        let auth = SecretString::from("Bearer test");
+        let url = "https://api.example.com/jmap/".parse().unwrap();
         let mut create = BTreeMap::new();
-        create.insert(
-            "c1".to_string(),
-            Create {
-                name: "Inbox".into(),
-            },
-        );
-        JmapSet::<Probe>::new::<_, Probe>(
+        let name = "Inbox".into();
+        create.insert("c1".to_string(), Create { name });
+
+        let set = jmap_set::<_, Probe, _, Probe>(
+            IO,
             "a1".to_string(),
-            &make_auth(),
-            &make_url(),
+            &auth,
+            &url,
             "Mailbox/set",
             vec!["urn:ietf:params:jmap:mail".to_string()],
             JmapSetOptions {
                 create: Some(create),
                 ..Default::default()
             },
-        )
-        .unwrap()
-    }
-
-    fn build_http_reply(body: &[u8]) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
         );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body);
-        bytes
+
+        script(set, vec![reply]).output
     }
 
     #[test]
     fn success_returns_ok() {
-        let mut cor = make_set();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["Mailbox/set", {"newState":"s2","created":{"c1":{"id":"m1"}}}, "c0"]],
             "sessionState": "s2"
         }"#;
-        let reply = build_http_reply(body);
-        let out = expect_complete_ok(&mut cor, &reply);
+        let reply = ok(body);
+        let out = run(reply).unwrap();
         assert_eq!(out.new_state, "s2");
         assert_eq!(out.created["c1"], Probe { id: "m1".into() });
     }
 
     #[test]
     fn method_error_returns_method_error() {
-        let mut cor = make_set();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["error", {"type":"stateMismatch"}, "c0"]],
             "sessionState": "s1"
         }"#;
-        let reply = build_http_reply(body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(body);
+        let err = run(reply).unwrap_err();
         assert!(matches!(
             err,
             JmapSetError::Method(JmapMethodError::StateMismatch { .. })
@@ -332,93 +276,46 @@ mod tests {
 
     #[test]
     fn missing_response_returns_missing_response() {
-        let mut cor = make_set();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = build_http_reply(br#"{"methodResponses":[], "sessionState":"s1"}"#);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(br#"{"methodResponses":[], "sessionState":"s1"}"#);
+        let err = run(reply).unwrap_err();
         assert!(matches!(err, JmapSetError::MissingResponse));
     }
 
     #[test]
     fn parse_error_returns_parse_response() {
-        let mut cor = make_set();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["Mailbox/set", {"newState":42}, "c0"]],
             "sessionState": "s1"
         }"#;
-        let reply = build_http_reply(body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(body);
+        let err = run(reply).unwrap_err();
         assert!(matches!(err, JmapSetError::ParseResponse(_)));
     }
 
+    /// What Stalwart answers a call that changed nothing.
     #[test]
     fn a_refusal_naming_no_new_state_still_reads() {
-        let mut cor = make_set();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        // NOTE: what Stalwart answers a call that changed nothing.
         let body = br#"{
             "methodResponses": [["Mailbox/set", {"accountId":"a1","notCreated":{"c1":{"type":"invalidProperties"}}}, "c0"]],
             "sessionState": "s1"
         }"#;
-        let reply = build_http_reply(body);
-        let out = expect_complete_ok(&mut cor, &reply);
+        let reply = ok(body);
+        let out = run(reply).unwrap();
         assert_eq!(out.new_state, "");
         assert!(out.not_created.contains_key("c1"));
     }
 
     #[test]
     fn not_created_passthrough_succeeds() {
-        let mut cor = make_set();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["Mailbox/set", {"newState":"s2","notCreated":{"c1":{"type":"invalidArguments"}}}, "c0"]],
             "sessionState": "s2"
         }"#;
-        let reply = build_http_reply(body);
-        let out = expect_complete_ok(&mut cor, &reply);
+        let reply = ok(body);
+        let out = run(reply).unwrap();
         assert!(out.not_created.contains_key("c1"));
     }
 
-    fn expect_wants_write(cor: &mut JmapSet<Probe>, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut JmapSet<Probe>) {
-        match cor.resume(None) {
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut JmapSet<Probe>, reply: &[u8]) -> JmapSetOutput<Probe> {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut JmapSet<Probe>, reply: &[u8]) -> JmapSetError {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
-
-    /// RFC 8620 §5.3: a `created` entry holds the id and the properties
-    /// the server set or the client left out, nothing more, so every type
-    /// a `Foo/set` returns reads one holding its id alone.
     #[test]
     fn every_set_type_reads_a_created_entry_holding_its_id_alone() {
         let entry = serde_json::json!({ "id": "x" });

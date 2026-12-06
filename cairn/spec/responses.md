@@ -6,62 +6,65 @@ status: current
 
 # Responses
 
-How io-jmap reads what a JMAP server answers over HTTP/1.1, through io-http's readers, their failures surfacing as a variant of each coroutine's own error.
+How io-jmap reads what a JMAP server answers, through the response the host gives to io-http's `HttpSend` (or the pieces of a body io-http's streaming requests give), their failures surfacing as a variant of each coroutine's own error.
 
 ### Requirement: Responses are bounded
-Every request-response coroutine (`JmapSend` and the method coroutines built on it, `JmapSessionGet`, `JmapBlobUpload`, `JmapBlobDownload`) SHALL read its response through io-http's `Http11Send` with its default bounds: a response head over 64 KiB SHALL fail with `Send(HeadersTooLarge)`, a body over 256 MiB with `Send(BodyTooLarge)`, and a connection closed before the response ends with `Send(Eof)`.
-
-`JmapEventSource` SHALL read its head through `Http11HeadersRead`, failing with `ReadHeaders(TooLarge)` past 64 KiB, and its chunks through `Http11ChunksReadStream`, failing with `ReadChunks(ChunkTooLarge)` on a chunk over its `max_chunk_len`, 1 MiB by default (`JMAP_DEFAULT_MAX_CHUNK_LEN`) and settable after `new`, before the first resume. A chunk is a transport unit, not a frame: its bound is its own, and one chunk MAY hold any number of frames.
+Every request-response coroutine SHALL ask its exchange with io-http's default bounds, which io-http's layer applies: a response head over 64 KiB SHALL fail with `Send(Send(HeadersTooLarge))`, a body over 256 MiB with `Send(Send(BodyTooLarge))`, and a connection closed before the response ends with `Send(Send(Eof))`. The Event Source's body is unbounded, its frames bounded instead; a chunk of its body is a transport unit io-http decodes and hands over in pieces, with no bound of io-jmap's.
 
 ### Requirement: Method responses are decoded once
 `JmapResponse` SHALL keep the result of each method response as the JSON text the server sent (`Box<RawValue>`), and every coroutine SHALL decode that text once, straight into its typed response: no generic JSON tree is built of a response, so a property the library does not model costs no allocation, and what a response holds on the heap follows its wire size, not the number of values in it. The per-object errors of a `Foo/set` stay generic values until their wrapper types them, being few and small.
 
 #### Scenario: Emails carrying properties the library does not model
 - GIVEN an `Email/get` response of 1000 emails, each an id and 20 unmodelled properties
-- WHEN `JmapEmailGet` decodes it
+- WHEN `jmap_email_get` decodes it
 - THEN it allocates fewer than 2000 times, one string per id and the buffers, where a JSON tree took over 46000
 
 ### Requirement: Event source frames are bounded
-`JmapEventSource` SHALL fail with `FrameTooLarge(max_frame_len)` once one line of an SSE frame, or the data of one frame, exceeds its `max_frame_len`, 64 KiB by default (`JMAP_DEFAULT_MAX_FRAME_LEN`) and settable after `new`, before the first resume. The limit SHALL be handed to io-http's `SseFrameParser` as its `max_line_len` and its `max_event_len`, whose `LineTooLarge` and `EventTooLarge` both read as `FrameTooLarge`; io-jmap counts nothing itself. A line counts without its line end, the line in progress and a comment line included. The data of a frame counts as the caller reads it, the values of its `data` lines joined by a LF: the field names and the other fields (`event`, `id`, `retry`, unknown ones) are bounded as lines and do not add up, being replaced or dropped, not kept. A frame that fits is never refused, however many frames or comment lines the stream carries, and what the parser holds stays within one chunk and a small multiple of `max_frame_len`.
+`jmap_event_source_next` SHALL fail with `FrameTooLarge(max_frame_len)` once one line of an SSE frame, or the data of one frame, exceeds the `max_frame_len` of its `JmapEventSourceOptions`, 64 KiB by default (`JMAP_DEFAULT_MAX_FRAME_LEN`). The limit SHALL be handed to io-http's `SseFrameParser` as its `max_line_len` and its `max_event_len`, whose `LineTooLarge` and `EventTooLarge` both read as `FrameTooLarge`; io-jmap counts nothing itself. A line counts without its line end, the line in progress and a comment line included. The data of a frame counts as the caller reads it, the values of its `data` lines joined by a LF: the field names and the other fields (`event`, `id`, `retry`, unknown ones) are bounded as lines and do not add up, being replaced or dropped, not kept. A frame that fits is never refused, however many frames or comment lines the stream carries.
 
-#### Scenario: One chunk of many small frames
-- GIVEN a `JmapEventSource` with the default limits
-- WHEN the server sends one chunk holding 2000 frames of 43 bytes, past 64 KiB in all
-- THEN the coroutine yields the 2000 frames
+#### Scenario: One piece of many small frames
+- GIVEN a subscription with the default limits
+- WHEN the body brings one piece holding 2000 frames of 43 bytes, past 64 KiB in all
+- THEN `jmap_event_source_next` gives the 2000 frames, one read asked
 
 #### Scenario: A line that never ends
-- GIVEN a `JmapEventSource` with the default `max_frame_len`
-- WHEN the server streams chunks holding no line end, 64 KiB and one byte in all
-- THEN the coroutine completes with `FrameTooLarge(65536)`
+- GIVEN a subscription with the default `max_frame_len`
+- WHEN the body brings pieces holding no line end, 64 KiB and one byte in all
+- THEN `jmap_event_source_next` closes the stream and fails with `FrameTooLarge(65536)`
 
 #### Scenario: Data lines with no blank line
-- GIVEN a `JmapEventSource` whose `max_frame_len` is 64
-- WHEN the server streams `data:` lines with no blank line, whose values joined by a LF reach 64 bytes, then one more `data:` line
-- THEN the coroutine completes with `FrameTooLarge(64)`
+- GIVEN a subscription whose `max_frame_len` is 64
+- WHEN the body brings `data:` lines with no blank line, whose values joined by a LF reach 64 bytes, then one more `data:` line
+- THEN `jmap_event_source_next` closes the stream and fails with `FrameTooLarge(64)`
 
 ### Requirement: Event source frames carry their id
-`JmapEventSource` SHALL yield each StateChange as `Frame { change, id }`, `id` being the last event id the server set (RFC 8620 §7.3), kept across frames as the SSE parser keeps it, for the caller to hand back as `last_event_id` on its next connection. It SHALL read as a StateChange a frame naming the `state` event or no event, and SHALL skip a frame naming any other (the `ping` of RFC 8620 §7.3 among them) without yielding or failing; a frame it reads whose data is no StateChange still fails with `DecodeFrame`.
+`jmap_event_source_next` SHALL give each StateChange as `Change(JmapEventSourceFrame { change, id })`, `id` being the last event id the server set (RFC 8620 §7.3), kept across frames as the SSE parser keeps it, for the caller to hand back as `last_event_id` on its next connection. It SHALL read as a StateChange a frame naming the `state` event or no event, SHALL give a frame naming `ping` (RFC 8620 §7.3) as `Ping`, its data unread, and SHALL skip a frame naming any other without giving or failing; a frame it reads whose data is no StateChange still fails with `DecodeFrame`.
 
 #### Scenario: An event the client does not know
 - GIVEN a stream sending `event: other` with the data `hello`
 - WHEN the frame is read
-- THEN the coroutine asks for more bytes
+- THEN `jmap_event_source_next` reads on
 
 ### Requirement: Session discovery follows a redirect that stays put
-`JmapSessionGet` SHALL yield every 3xx answer as `WantsRedirect`, following none. `JmapClientStd::session_get` SHALL follow it, on the same stream and with the same credentials, when the redirect keeps the scheme, host and port and the server keeps the connection, five times at most, and SHALL fail with `UnexpectedRedirect(url)` in every other case: another origin, a closed connection, a sixth redirect. `JmapClientStd::blob_upload` and `blob_download` follow none.
+`jmap_session_get` SHALL follow a redirect (301, 302, 303, 307, 308, `HttpRedirect::from_response`) keeping the scheme, host and port, with the same credential, five times at most, whatever the connection: the host reopens it if the server closed it. It SHALL fail with `UnexpectedRedirect(url)` for a redirect to another origin or a sixth one. `jmap_send`, `jmap_blob_upload` and `jmap_blob_download` SHALL follow none, failing with `UnexpectedRedirect(url)` (a 3xx carrying no usable location reads as its status, `HttpStatus`).
 
 #### Scenario: A well-known URL answering with a redirect
-- GIVEN a server answering `GET /.well-known/jmap` with a 301 to `/jmap/session` and keeping the connection
-- WHEN `session_get` runs on the bare authority
-- THEN it sends `GET /jmap/session` on the same stream and returns that session
+- GIVEN a server answering `GET /.well-known/jmap` with a 301 to `/jmap/session`
+- WHEN `jmap_session_get` runs on the bare authority
+- THEN it sends `GET /jmap/session` with the same `Authorization` and returns that session
+
+#### Scenario: A redirect closing the connection
+- GIVEN the same redirect with `Connection: close`
+- WHEN `JmapClient::session_get` runs
+- THEN it follows it on a new connection
 
 ### Requirement: Blob downloads take their own limit
-`JmapBlobDownload` SHALL fail with `Send(BodyTooLarge(max_len))` once the blob exceeds its `max_len`, 256 MiB by default and settable after `new`. `JmapClientStd::blob_download` SHALL apply the client's `max_blob_len`, same default.
+`jmap_blob_download` SHALL ask its exchange with its `max_len` as `HttpSendParams::max_body_len`, failing with `Send(Send(BodyTooLarge(max_len)))` once the blob exceeds it. `JmapClient::blob_download` SHALL pass `max_blob_len()`, `HTTP_DEFAULT_MAX_BODY_LEN` (256 MiB) unless the client sets its own.
 
 #### Scenario: A blob over the limit
-- GIVEN a `JmapBlobDownload` whose `max_len` is 4
+- GIVEN a `jmap_blob_download` whose `max_len` is 4, over io-http's layer
 - WHEN the server answers 200 with a 10-byte body
-- THEN the coroutine completes with `Send(BodyTooLarge(4))`
+- THEN the coroutine completes with `Send(Send(BodyTooLarge(4)))`
 
 ### Requirement: Set errors keep what the server named
 Every per-object `SetError` enum (`JmapMailboxSetItemError`, `JmapEmailSetItemError`, `JmapEmailImportItemError`, `JmapEmailCopyItemError`, `JmapIdentitySetItemError`, `JmapEmailSubmissionSetItemError`, `JmapAddressBookSetItemError`, `JmapCalendarSetItemError`, `JmapContactCardSetItemError`, `JmapContactCardCopyItemError`, `JmapCalendarEventSetItemError`) SHALL read a type it does not model, or a modelled type whose other properties do not fit, as `Other { type_name, description }`, carrying the `type` and `description` the server sent, and SHALL display it as `JMAP <type>[: <description>]`. A `Foo/set` error that is no SetError object at all SHALL read as `Other` with an empty `type_name`.
@@ -84,9 +87,9 @@ Every per-object `SetError` enum (`JmapMailboxSetItemError`, `JmapEmailSetItemEr
 - THEN `not_created["s0"]` is `InvalidRecipients { invalid_recipients: ["a@x", "b@y"], .. }`
 
 ### Requirement: A missing new state is empty
-`JmapSet` and `JmapVacationResponseSet` SHALL read a `newState` the server leaves out (Stalwart, on a call that changed nothing) or sends as `null` (Fastmail, on `VacationResponse/set`) as an empty `new_state`, rather than failing a call whose changes the server applied.
+`jmap_set` and `jmap_vacation_response_set` SHALL read a `newState` the server leaves out (Stalwart, on a call that changed nothing) or sends as `null` (Fastmail, on `VacationResponse/set`) as an empty `new_state`, rather than failing a call whose changes the server applied.
 
-So SHALL every method answering like a `Foo/set`: `JmapEmailSubmissionSet`, `JmapEmailSubmissionCancel`, `JmapEmailImport`, `JmapEmailCopy` and `JmapContactCardCopy` read their response through the one response type `JmapSet` reads, a call that changed nothing being the one whose `notCreated` or `notUpdated` the caller needs. `JmapEmailParse` SHALL read a `parsed: null` (RFC 8621 §4.9, no blob parsed) as an empty map, keeping `not_parsable` and `not_found`.
+So SHALL every method answering like a `Foo/set`: `jmap_email_submission_set`, `jmap_email_submission_cancel`, `jmap_email_import`, `jmap_email_copy` and `jmap_contact_card_copy` read their response through the one response type `jmap_set` reads, a call that changed nothing being the one whose `notCreated` or `notUpdated` the caller needs. `jmap_email_parse` SHALL read a `parsed: null` (RFC 8621 §4.9, no blob parsed) as an empty map, keeping `not_parsable` and `not_found`.
 
 #### Scenario: Every submission refused
 - GIVEN an `EmailSubmission/set` whose one create has no recipient
@@ -94,7 +97,7 @@ So SHALL every method answering like a `Foo/set`: `JmapEmailSubmissionSet`, `Jma
 - THEN the coroutine completes with an empty `new_state` and `not_created["c1"]` is `NoRecipients`
 
 ### Requirement: A refused vacation update is an error
-`JmapVacationResponseSet` SHALL complete with `NotUpdated(JmapVacationResponseSetItemError)` when the response names the singleton under `notUpdated` (RFC 8620 §5.3), the update having one target and a success echoing nothing being otherwise indistinguishable from a refusal. The item error SHALL model `invalidProperties` and `invalidPatch` and keep any other type as `Other`, as every per-object SetError enum does. `JmapClientStd::vacation_response_set` SHALL return it as `VacationResponseSet(NotUpdated(..))`.
+`jmap_vacation_response_set` SHALL complete with `NotUpdated(JmapVacationResponseSetItemError)` when the response names the singleton under `notUpdated` (RFC 8620 §5.3), the update having one target and a success echoing nothing being otherwise indistinguishable from a refusal. The item error SHALL model `invalidProperties` and `invalidPatch` and keep any other type as `Other`, as every per-object SetError enum does. `JmapClient::vacation_response_set` SHALL return it as `VacationResponseSet(NotUpdated(..))`.
 
 #### Scenario: A date the server refuses
 - GIVEN an update whose `toDate` the server does not accept
@@ -102,7 +105,7 @@ So SHALL every method answering like a `Foo/set`: `JmapEmailSubmissionSet`, `Jma
 - THEN the coroutine completes with `NotUpdated(InvalidProperties { properties: ["toDate"], .. })`, displayed `JMAP VacationResponse/set failed: JMAP invalidProperties [toDate]`
 
 ### Requirement: A submission keeps the implicit Email/set answer
-`JmapEmailSubmissionSet` SHALL read, after the `EmailSubmission/set` response, the response to the `Email/set` the server runs for `onSuccessUpdateEmail` and `onSuccessDestroyEmail` (RFC 8621 §7.5), found by its name (`Email/set`, or `error`) and the call id of the submission, not by position, and SHALL hand it over as `email_set`: `None` when the server sent none, `Some(Ok(JmapEmailSetOutput))` when it answered, `Some(Err(JmapMethodError))` when that call failed whole or its response could not be read. A failed implicit call SHALL NOT fail the coroutine: the submissions in `created` were sent, and an error would read as nothing sent.
+`jmap_email_submission_set` SHALL read, after the `EmailSubmission/set` response, the response to the `Email/set` the server runs for `onSuccessUpdateEmail` and `onSuccessDestroyEmail` (RFC 8621 §7.5), found by its name (`Email/set`, or `error`) and the call id of the submission, not by position, and SHALL hand it over as `email_set`: `None` when the server sent none, `Some(Ok(JmapEmailSetOutput))` when it answered, `Some(Err(JmapMethodError))` when that call failed whole or its response could not be read. A failed implicit call SHALL NOT fail the coroutine: the submissions in `created` were sent, and an error would read as nothing sent.
 
 #### Scenario: Sent but not filed
 - GIVEN a submission with `onSuccessUpdateEmail` moving the email to a mailbox that is gone
@@ -110,7 +113,7 @@ So SHALL every method answering like a `Foo/set`: `JmapEmailSubmissionSet`, `Jma
 - THEN the coroutine completes with the created submission and `email_set` is `Some(Ok(..))` whose `not_updated["e1"]` is `NotFound`
 
 ### Requirement: Request errors keep the problem the server named
-`JmapSend`, and every method coroutine through its `Send` variant, SHALL read the body of a non-2xx answer as problem details (RFC 7807) and, when its `type` is in the `urn:ietf:params:jmap:error:` namespace, fail with `Request { status, error }`, `error` being a `JmapRequestError`: `UnknownCapability`, `NotJson` (`notJSON`), `NotRequest`, `Limit { limit }` (RFC 8620 §3.6.1), or `Other { type_name }` for a type of the namespace it does not model, each keeping the `detail`. Any other non-2xx answer (no body, a body that is no problem, a problem of another namespace such as `about:blank`) SHALL fail with `HttpStatus(status)` as before, so a caller keyed on a status keeps seeing it. `JmapMethodError` SHALL NOT model the four request-level types, which never arrive as a method response.
+`jmap_send`, and every method coroutine through its `Send` variant, SHALL read the body of a non-2xx answer as problem details (RFC 7807) and, when its `type` is in the `urn:ietf:params:jmap:error:` namespace, fail with `Request { status, error }`, `error` being a `JmapRequestError`: `UnknownCapability`, `NotJson` (`notJSON`), `NotRequest`, `Limit { limit }` (RFC 8620 §3.6.1), or `Other { type_name }` for a type of the namespace it does not model, each keeping the `detail`. Any other non-2xx answer (no body, a body that is no problem, a problem of another namespace such as `about:blank`) SHALL fail with `HttpStatus(status)`, so a caller keyed on a status sees it. `JmapMethodError` SHALL NOT model the four request-level types, which never arrive as a method response.
 
 #### Scenario: Too many calls
 - GIVEN a request with more calls than the server takes
@@ -121,22 +124,40 @@ So SHALL every method answering like a `Foo/set`: `JmapEmailSubmissionSet`, `Jma
 `JmapMethodError` SHALL read a method error type it does not model as `Other { type_name, description }`, displayed `JMAP <type>[: <description>]`, and SHALL keep the `arguments` a server names on `invalidArguments`, displayed `JMAP invalidArguments [<arguments>]`. A method response named `error` whose arguments are no error object SHALL read as `Other` with an empty `type_name` and the parse failure as `description`.
 
 ### Requirement: A chained query keeps the query order
-Every coroutine chaining a `Foo/query` into a back-referenced `Foo/get` (`JmapMailboxQuery`, `JmapEmailQuery`, `JmapEmailSubmissionQuery`, `JmapCalendarEventQuery`, `JmapContactCardQuery`) SHALL return the fetched objects in the order of the query `ids`, an object the query did not name last, whatever order the server lists them in, and SHALL return the `/get`'s `notFound` as `not_found`, in the order the server sent it.
+Every coroutine chaining a `Foo/query` into a back-referenced `Foo/get` (`jmap_mailbox_query`, `jmap_email_query`, `jmap_email_submission_query`, `jmap_calendar_event_query`, `jmap_contact_card_query`) SHALL return the fetched objects in the order of the query `ids`, an object the query did not name last, whatever order the server lists them in, and SHALL return the `/get`'s `notFound` as `not_found`, in the order the server sent it.
 
 #### Scenario: A server listing in its own order
 - GIVEN `Mailbox/query` answering `ids: ["m3", "m1", "m2"]` and `Mailbox/get` listing `m1`, `m2`, `m3`
-- WHEN `JmapMailboxQuery` completes
+- WHEN `jmap_mailbox_query` completes
 - THEN its `mailboxes` are `m3`, `m1`, `m2`
 
 #### Scenario: An email gone between the query and the get
 - GIVEN `Email/query` answering `ids: ["e1", "e2"]` and `Email/get` listing `e1` with `notFound: ["e2"]`
-- WHEN `JmapEmailQuery` completes
+- WHEN `jmap_email_query` completes
 - THEN its `emails` hold `e1` and its `not_found` is `["e2"]`
 
 ### Requirement: An object that does not deserialize is reported, not fatal
-`JmapEmailGet`, `JmapEmailQuery`, `JmapMailboxGet` and `JmapMailboxQuery` SHALL read each object of the `/get` `list` on its own. An object that does not deserialize SHALL be returned in `unparsed` as a `JmapUnparsed { id, error }`, `id` the object's `id` when it is a string and `error` the message of the deserialization failure, the other objects returned as usual. A response whose `list` is no array SHALL still fail whole, with `ParseGetResponse` from a chained query and `Get(ParseResponse)` from `JmapEmailGet` and `JmapMailboxGet`.
+`jmap_email_get`, `jmap_email_query`, `jmap_mailbox_get` and `jmap_mailbox_query` SHALL read each object of the `/get` `list` on its own. An object that does not deserialize SHALL be returned in `unparsed` as a `JmapUnparsed { id, error }`, `id` the object's `id` when it is a string and `error` the message of the deserialization failure, the other objects returned as usual. A response whose `list` is no array SHALL still fail whole, with `ParseGetResponse` from a chained query and `Get(ParseResponse)` from `jmap_email_get` and `jmap_mailbox_get`.
 
 #### Scenario: One malformed email among two
 - GIVEN an `Email/get` answering `list: [{"id": "e1", …}, {"id": "e2", "receivedAt": 42}]`
-- WHEN `JmapEmailGet` completes
+- WHEN `jmap_email_get` completes
 - THEN its `emails` hold `e1` and its `unparsed` holds `{id: Some("e2"), error: …}`
+
+### Requirement: An Event Source is read frame by frame
+`jmap_event_source_open` SHALL send the subscription with `HttpStreamOpen`, its body unbounded (`max_body_len: usize::MAX`), close the stream and fail with `HttpStatus` on a non-2xx head, and give a `JmapEventSource`, `#[must_use]`. `jmap_event_source_next` SHALL read the body with `HttpStreamRead`, feed each piece to io-http's `SseFrameParser` and give the next `JmapEventSourceEvent`: a StateChange as `Change(JmapEventSourceFrame { change, id })`, a frame naming the `ping` event as `Ping`, with no read asked past it; `None` once the stream ended, the end of the stream inside a chunked or a length body counting as its end. A ping handing control back is how a caller stops between two StateChanges, at the pace it asked (`ping_seconds`). A frame too large or whose data is no StateChange SHALL close the stream before failing. A host failure SHALL fail with `Send`, nothing more asked: `Send(Net(Interrupted))` is how a host stops a read in flight, the stream then gone. `jmap_event_source_close` SHALL close a stream not ended, and ask nothing for one that did.
+
+#### Scenario: A host stopping a subscription
+- GIVEN a subscription waiting for its next frame
+- WHEN the host answers the read `Interrupted`
+- THEN `jmap_event_source_next` fails with `Send(Net(Interrupted))` and asks nothing more
+
+#### Scenario: A server sending only pings
+- GIVEN a subscription whose server sends a ping every 100 ms and no StateChange
+- WHEN the std client calls `event_source_next`
+- THEN it returns `Ping` at the first ping, for the caller to check its stop condition
+
+#### Scenario: A source given up unclosed
+- GIVEN a source `JmapClientStd::event_source_open` gave, dropped without `event_source_close`
+- WHEN the client runs its next request
+- THEN it closes the stream first, and with it the connection

@@ -1,16 +1,19 @@
-//! Generic JMAP `Foo/changes` coroutine (RFC 8620 §5.2): wraps [`JmapSend`]
-//! with a `since_state` cursor and decodes the changed-id lists.
+//! Generic JMAP `Foo/changes` coroutine (RFC 8620 §5.2): [`jmap_changes`]
+//! sends a `since_state` cursor and decodes the changed-id lists.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::rfc8620::changes::{JmapChanges, JmapChangesOptions};
+//! use io_free::io::Io;
+//! use io_http::coroutine::Http;
+//! use io_jmap::rfc8620::changes::{JmapChangesOptions, jmap_changes};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! let auth = SecretString::from("Bearer xyz");
 //! let api_url: Url = "https://api.example.com/jmap/".parse().unwrap();
-//! let coroutine = JmapChanges::new(
+//! let coroutine = jmap_changes(
+//!     Io::<Http>::new(),
 //!     "a1".into(),
 //!     &auth,
 //!     &api_url,
@@ -18,22 +21,24 @@
 //!     vec!["urn:ietf:params:jmap:mail".into()],
 //!     "s1",
 //!     JmapChangesOptions::default(),
-//! )
-//! .unwrap();
+//! );
 //! # let _ = coroutine;
 //! ```
 
-use alloc::{string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    jmap_try,
-    rfc8620::{error::JmapMethodError, request::JmapBatch, send::*},
+use crate::rfc8620::{
+    error::JmapMethodError,
+    request::JmapRequest,
+    send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
 };
 
 /// Failure causes during a JMAP `Foo/changes` flow.
@@ -56,7 +61,9 @@ pub enum JmapChangesError {
     Method(#[from] JmapMethodError),
 }
 
-/// Options for [`JmapChanges::new`].
+jmap_call_error!(JmapChangesError);
+
+/// Options for [`jmap_changes`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapChangesOptions {
     /// Server-side cap on the number of changes returned. `None` lets the
@@ -64,12 +71,13 @@ pub struct JmapChangesOptions {
     pub max_changes: Option<u64>,
 }
 
-/// Successful terminal output of [`JmapChanges`] and of the per-type wrappers
-/// ([`JmapMailboxChanges`], [`JmapEmailChanges`], [`JmapThreadChanges`]).
+/// Successful output of [`jmap_changes`] and of the per-type wrappers
+/// ([`jmap_mailbox_changes`], [`jmap_email_changes`],
+/// [`jmap_thread_changes`] and the others).
 ///
-/// [`JmapMailboxChanges`]: crate::rfc8621::mailbox::changes::JmapMailboxChanges
-/// [`JmapEmailChanges`]: crate::rfc8621::email::changes::JmapEmailChanges
-/// [`JmapThreadChanges`]: crate::rfc8621::thread::changes::JmapThreadChanges
+/// [`jmap_mailbox_changes`]: crate::rfc8621::mailbox::changes::jmap_mailbox_changes
+/// [`jmap_email_changes`]: crate::rfc8621::email::changes::jmap_email_changes
+/// [`jmap_thread_changes`]: crate::rfc8621::thread::changes::jmap_thread_changes
 #[derive(Clone, Debug)]
 pub struct JmapChangesOutput {
     /// The new server state after the call.
@@ -82,94 +90,52 @@ pub struct JmapChangesOutput {
     pub updated: Vec<String>,
     /// Ids of objects destroyed since the requested state.
     pub destroyed: Vec<String>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// Generic I/O-free coroutine for the JMAP `Foo/changes` method (RFC 8620
+/// Sends a single-call `Foo/changes` and decodes its response (RFC 8620
 /// §5.2).
-pub struct JmapChanges {
-    state: State,
+#[allow(clippy::too_many_arguments)]
+pub async fn jmap_changes<V: Yields<HttpSend>>(
+    io: Io<V>,
+    account_id: String,
+    http_auth: &SecretString,
+    api_url: &Url,
+    method: impl Into<String>,
+    capabilities: Vec<String>,
+    since_state: impl Into<String>,
+    opts: JmapChangesOptions,
+) -> Result<JmapChangesOutput, JmapChangesError> {
+    let since_state = since_state.into();
+    let args = ChangesArgs {
+        account_id: &account_id,
+        since_state: &since_state,
+        max_changes: opts.max_changes,
+    };
+
+    let request =
+        jmap_request_one(method, capabilities, &args).map_err(JmapChangesError::SerializeArgs)?;
+    jmap_changes_send(io, http_auth, api_url, &request).await
 }
 
-impl JmapChanges {
-    /// Builds a single-call `Foo/changes` batch and wraps it in [`JmapSend`].
-    pub fn new(
-        account_id: String,
-        http_auth: &SecretString,
-        api_url: &Url,
-        method: impl Into<String>,
-        capabilities: Vec<String>,
-        since_state: impl Into<String>,
-        opts: JmapChangesOptions,
-    ) -> Result<Self, JmapChangesError> {
-        let since_state = since_state.into();
-        let args = serde_json::to_value(ChangesArgs {
-            account_id: &account_id,
-            since_state: &since_state,
-            max_changes: opts.max_changes,
-        })
-        .map_err(JmapChangesError::SerializeArgs)?;
+/// Sends a pre-built `request` and decodes its first method response as a
+/// `Foo/changes` one.
+pub async fn jmap_changes_send<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    api_url: &Url,
+    request: &JmapRequest,
+) -> Result<JmapChangesOutput, JmapChangesError> {
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, api_url, request).await?;
+    let response: ChangesResponse =
+        serde_json::from_str(args.get()).map_err(JmapChangesError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add(method, args);
-        let request = batch.into_request(capabilities);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-
-    /// Wraps a pre-built [`JmapSend`].
-    pub fn from_send(send: JmapSend) -> Self {
-        Self {
-            state: State::Send(send),
-        }
-    }
-}
-
-impl JmapCoroutine for JmapChanges {
-    type Yield = JmapYield;
-    type Return = Result<JmapChangesOutput, JmapChangesError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(JmapChangesError::MissingResponse));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<ChangesResponse>(args.get()) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapChangesOutput {
-                        new_state: r.new_state,
-                        has_more_changes: r.has_more_changes,
-                        created: r.created,
-                        updated: r.updated,
-                        destroyed: r.destroyed,
-                        keep_alive,
-                    })),
-                    Err(err) => {
-                        JmapCoroutineState::Complete(Err(JmapChangesError::ParseResponse(err)))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapChangesOutput {
+        new_state: response.new_state,
+        has_more_changes: response.has_more_changes,
+        created: response.created,
+        updated: response.updated,
+        destroyed: response.destroyed,
+    })
 }
 
 #[derive(Serialize)]
@@ -193,53 +159,39 @@ struct ChangesResponse {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString, vec};
+    use alloc::{string::ToString, vec};
 
-    use crate::rfc8620::changes::*;
+    use io_http::coroutine::{Http, HttpOutput};
 
-    fn make_auth() -> SecretString {
-        SecretString::from("Bearer test")
-    }
+    use crate::{rfc8620::changes::*, script::*};
 
-    fn make_url() -> Url {
-        "https://api.example.com/jmap/".parse().unwrap()
-    }
+    const IO: Io<Http> = Io::new();
 
-    fn make_changes() -> JmapChanges {
-        JmapChanges::new(
+    fn run(reply: HttpOutput<'static>) -> Result<JmapChangesOutput, JmapChangesError> {
+        let auth = SecretString::from("Bearer test");
+        let url = "https://api.example.com/jmap/".parse().unwrap();
+        let changes = jmap_changes(
+            IO,
             "a1".to_string(),
-            &make_auth(),
-            &make_url(),
+            &auth,
+            &url,
             "Email/changes",
             vec!["urn:ietf:params:jmap:mail".to_string()],
             "s1",
             JmapChangesOptions::default(),
-        )
-        .unwrap()
-    }
-
-    fn build_http_reply(body: &[u8]) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
         );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body);
-        bytes
+
+        script(changes, vec![reply]).output
     }
 
     #[test]
     fn success_returns_ok() {
-        let mut cor = make_changes();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["Email/changes", {"newState":"s2","hasMoreChanges":false,"created":["e1"],"updated":[],"destroyed":["e2"]}, "c0"]],
             "sessionState": "s2"
         }"#;
-        let reply = build_http_reply(body);
-        let out = expect_complete_ok(&mut cor, &reply);
+        let reply = ok(body);
+        let out = run(reply).unwrap();
         assert_eq!(out.new_state, "s2");
         assert_eq!(out.created, vec!["e1".to_string()]);
         assert_eq!(out.destroyed, vec!["e2".to_string()]);
@@ -247,85 +199,41 @@ mod tests {
 
     #[test]
     fn method_error_returns_method_error() {
-        let mut cor = make_changes();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["error", {"type":"cannotCalculateChanges"}, "c0"]],
             "sessionState": "s1"
         }"#;
-        let reply = build_http_reply(body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(body);
+        let err = run(reply).unwrap_err();
         assert!(matches!(err, JmapChangesError::Method(_)));
     }
 
     #[test]
     fn missing_response_returns_missing_response() {
-        let mut cor = make_changes();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = build_http_reply(br#"{"methodResponses":[], "sessionState":"s"}"#);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(br#"{"methodResponses":[], "sessionState":"s"}"#);
+        let err = run(reply).unwrap_err();
         assert!(matches!(err, JmapChangesError::MissingResponse));
     }
 
     #[test]
     fn parse_error_returns_parse_response() {
-        let mut cor = make_changes();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["Email/changes", {"newState":42}, "c0"]],
             "sessionState": "s"
         }"#;
-        let reply = build_http_reply(body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let reply = ok(body);
+        let err = run(reply).unwrap_err();
         assert!(matches!(err, JmapChangesError::ParseResponse(_)));
     }
 
     #[test]
     fn has_more_changes_flag_propagates() {
-        let mut cor = make_changes();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "methodResponses": [["Email/changes", {"newState":"s2","hasMoreChanges":true,"created":[],"updated":[],"destroyed":[]}, "c0"]],
             "sessionState": "s2"
         }"#;
-        let reply = build_http_reply(body);
-        let out = expect_complete_ok(&mut cor, &reply);
+        let reply = ok(body);
+        let out = run(reply).unwrap();
         assert!(out.has_more_changes);
-    }
-
-    fn expect_wants_write(cor: &mut JmapChanges, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut JmapChanges) {
-        match cor.resume(None) {
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut JmapChanges, reply: &[u8]) -> JmapChangesOutput {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut JmapChanges, reply: &[u8]) -> JmapChangesError {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

@@ -1,77 +1,47 @@
 //! JMAP `Identity/set` coroutine (RFC 8621 §6.4): builds a custom set batch
-//! rather than reuse the generic `JmapSet`, a `created` entry holding only
-//! what the server set (RFC 8620 §5.3), which reads as an identity once laid
-//! over the create it answers.
+//! rather than reuse the generic [`jmap_set`], a `created` entry holding
+//! only what the server set (RFC 8620 §5.3), which reads as an identity once
+//! laid over the create it answers.
+//!
+//! [`jmap_set`]: crate::rfc8620::set::jmap_set
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::identity::set::{JmapIdentitySet, JmapIdentitySetArgs},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::identity::set::JmapIdentitySetArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
 //! let mut args = JmapIdentitySetArgs::default();
 //! args.destroy("id1");
-//! let mut coroutine = JmapIdentitySet::new(&session, &auth, args).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let out = client.identity_set(args).unwrap();
 //!
 //! println!("new state {}", out.new_state);
 //! ```
 
 use core::fmt;
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::{JmapMethodError, write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
     },
     rfc8621::{
@@ -251,7 +221,9 @@ impl JmapIdentitySetArgs {
     }
 }
 
-/// Successful terminal output of [`JmapIdentitySet`].
+jmap_call_error!(JmapIdentitySetError);
+
+/// Successful output of [`jmap_identity_set`].
 #[derive(Clone, Debug)]
 pub struct JmapIdentitySetOutput {
     /// The new server state after the call.
@@ -268,137 +240,79 @@ pub struct JmapIdentitySetOutput {
     pub not_updated: BTreeMap<String, JmapIdentitySetItemError>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, JmapIdentitySetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Identity/set` method.
-pub struct JmapIdentitySet {
-    creates: serde_json::Map<String, serde_json::Value>,
-    state: State,
-}
-
-impl JmapIdentitySet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: JmapIdentitySetArgs,
-    ) -> Result<Self, JmapIdentitySetError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
-
-        let json_args = serde_json::to_value(IdentitySetRequest {
-            account_id,
-            create: args.create,
-            update: args.update,
-            destroy: args.destroy,
-        })
+/// Creates, updates and destroys sender identities (`Identity/set`).
+pub async fn jmap_identity_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: JmapIdentitySetArgs,
+) -> Result<JmapIdentitySetOutput, JmapIdentitySetError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
+    let using = vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_MAIL_CAPABILITY.into(),
+        JMAP_SUBMISSION_CAPABILITY.into(),
+    ];
+    let args = IdentitySetRequest {
+        account_id,
+        create: args.create,
+        update: args.update,
+        destroy: args.destroy,
+    };
+    let request = jmap_request_one("Identity/set", using, &args)
         .map_err(JmapIdentitySetError::SerializeArgs)?;
 
-        let creates = match &json_args["create"] {
-            serde_json::Value::Object(creates) => creates.clone(),
+    let creates = request
+        .method_calls
+        .first()
+        .and_then(|(_, args, _)| args.get("create"));
+
+    let creates = match creates {
+        Some(serde_json::Value::Object(creates)) => creates.clone(),
+        _ => serde_json::Map::new(),
+    };
+
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let r: IdentitySetResponse =
+        serde_json::from_str(args.get()).map_err(JmapIdentitySetError::ParseResponse)?;
+
+    let mut created = BTreeMap::new();
+    for (client_id, entry) in r.created.unwrap_or_default() {
+        let mut identity = match creates.get(&client_id) {
+            Some(serde_json::Value::Object(create)) => create.clone(),
             _ => serde_json::Map::new(),
         };
+        identity.extend(entry);
 
-        let mut batch = JmapBatch::new();
-        batch.add("Identity/set", json_args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-            JMAP_SUBMISSION_CAPABILITY.into(),
-        ]);
+        let identity = serde_json::from_value(serde_json::Value::Object(identity))
+            .map_err(JmapIdentitySetError::ParseResponse)?;
+        created.insert(client_id, identity);
+    }
 
-        Ok(Self {
-            creates,
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
+    let updated = r
+        .updated
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, entry)| {
+            let identity = entry.and_then(|mut entry| {
+                entry.insert("id".into(), id.clone().into());
+                serde_json::from_value(serde_json::Value::Object(entry)).ok()
+            });
+            (id, identity)
         })
-    }
-}
+        .collect();
 
-impl JmapCoroutine for JmapIdentitySet {
-    type Yield = JmapYield;
-    type Return = Result<JmapIdentitySetOutput, JmapIdentitySetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapIdentitySetError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                let r = match serde_json::from_str::<IdentitySetResponse>(args.get()) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        return JmapCoroutineState::Complete(Err(
-                            JmapIdentitySetError::ParseResponse(err),
-                        ));
-                    }
-                };
-
-                let mut created = BTreeMap::new();
-                for (client_id, entry) in r.created.unwrap_or_default() {
-                    let mut identity = match self.creates.get(&client_id) {
-                        Some(serde_json::Value::Object(create)) => create.clone(),
-                        _ => serde_json::Map::new(),
-                    };
-                    identity.extend(entry);
-
-                    match serde_json::from_value(serde_json::Value::Object(identity)) {
-                        Ok(identity) => {
-                            created.insert(client_id, identity);
-                        }
-                        Err(err) => {
-                            return JmapCoroutineState::Complete(Err(
-                                JmapIdentitySetError::ParseResponse(err),
-                            ));
-                        }
-                    }
-                }
-
-                let updated = r
-                    .updated
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(id, entry)| {
-                        let identity = entry.and_then(|mut entry| {
-                            entry.insert("id".into(), id.clone().into());
-                            serde_json::from_value(serde_json::Value::Object(entry)).ok()
-                        });
-                        (id, identity)
-                    })
-                    .collect();
-
-                JmapCoroutineState::Complete(Ok(JmapIdentitySetOutput {
-                    new_state: r.new_state.unwrap_or_default(),
-                    created,
-                    updated,
-                    destroyed: r.destroyed.unwrap_or_default(),
-                    not_created: r.not_created.unwrap_or_default(),
-                    not_updated: r.not_updated.unwrap_or_default(),
-                    not_destroyed: r.not_destroyed.unwrap_or_default(),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapIdentitySetOutput {
+        new_state: r.new_state.unwrap_or_default(),
+        created,
+        updated,
+        destroyed: r.destroyed.unwrap_or_default(),
+        not_created: r.not_created.unwrap_or_default(),
+        not_updated: r.not_updated.unwrap_or_default(),
+        not_destroyed: r.not_destroyed.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]
@@ -437,30 +351,26 @@ struct IdentitySetResponse {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, format, string::ToString, vec::Vec};
+    use alloc::{collections::BTreeMap, string::ToString, vec};
 
-    use secrecy::SecretString;
+    use io_http::coroutine::{Http, HttpOutput};
     use serde_json::{from_value, json};
 
-    use super::{
-        JmapIdentityCreate, JmapIdentitySet, JmapIdentitySetArgs, JmapIdentitySetItemError,
-    };
-    use crate::{
-        coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-        rfc8620::session::JmapSession,
-    };
+    use crate::{rfc8621::identity::set::*, script::*};
 
-    /// What Fastmail answers a create (RFC 8620 §5.3): the id and what it
-    /// set, `mayDelete`, the rest being the client's.
-    #[test]
-    fn a_created_identity_reads_from_its_create_and_the_answer() {
-        let session: JmapSession = serde_json::from_value(json!({
+    const IO: Io<Http> = Io::new();
+
+    fn make_session() -> JmapSession {
+        serde_json::from_value(json!({
             "username": "", "accounts": {},
             "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
             "capabilities": {}, "apiUrl": "https://api.example.com/jmap/",
             "downloadUrl": "", "uploadUrl": "", "eventSourceUrl": "", "state": ""
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn set() -> Result<JmapIdentitySetOutput, JmapIdentitySetError> {
         let create = JmapIdentityCreate {
             name: "Alice".into(),
             email: "alice@example.org".into(),
@@ -470,30 +380,23 @@ mod tests {
             create: BTreeMap::from([("c1".into(), create)]),
             ..Default::default()
         };
+
+        let session = make_session();
         let auth = SecretString::from("Bearer test");
-        let mut coroutine = JmapIdentitySet::new(&session, &auth, args).unwrap();
+        jmap_identity_set(IO, &session, &auth, args).await
+    }
 
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_))
-        ));
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsRead)
-        ));
+    fn run(reply: HttpOutput<'static>) -> Result<JmapIdentitySetOutput, JmapIdentitySetError> {
+        script(set(), vec![reply]).output
+    }
 
+    /// What Fastmail answers a create (RFC 8620 §5.3): the id and what it
+    /// set, `mayDelete`, the rest being the client's.
+    #[test]
+    fn a_created_identity_reads_from_its_create_and_the_answer() {
         let body = br#"{"methodResponses":[["Identity/set",{"accountId":"a1","newState":"s2","created":{"c1":{"id":"I1","mayDelete":true}},"updated":{"I0":null}},"c0"]],"sessionState":"s2"}"#;
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
-        let reply: Vec<u8> = reply;
 
-        let JmapCoroutineState::Complete(Ok(out)) = coroutine.resume(Some(&reply)) else {
-            panic!("the set did not complete");
-        };
+        let out = run(ok(body)).unwrap();
         let identity = &out.created["c1"];
         assert_eq!(identity.id, "I1");
         assert_eq!(identity.name, "Alice");

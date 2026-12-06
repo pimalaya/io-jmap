@@ -8,59 +8,23 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email::query::{JmapEmailQuery, JmapEmailQueryOptions},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8621::email::query::JmapEmailQueryOptions,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine = JmapEmailQuery::new(
-//!     &session,
-//!     &auth,
-//!     JmapEmailQueryOptions {
-//!         position: Some(0),
-//!         limit: Some(20),
-//!         ..Default::default()
-//!     },
-//! )
-//! .unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! let opts = JmapEmailQueryOptions {
+//!     position: Some(0),
+//!     limit: Some(20),
+//!     ..Default::default()
 //! };
+//! let out = client.email_query(opts).unwrap();
 //!
 //! println!("{} emails", out.emails.len());
 //! ```
@@ -69,13 +33,13 @@ use core::ops::Not;
 
 use alloc::{string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::JmapMethodError,
@@ -253,7 +217,7 @@ pub enum JmapEmailQueryError {
     GetMethod(JmapMethodError),
 }
 
-/// Options for [`JmapEmailQuery::new`].
+/// Options for [`jmap_email_query`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailQueryOptions {
     /// Filter criteria; `None` matches all emails.
@@ -297,7 +261,7 @@ impl Default for JmapEmailQueryOptions {
     }
 }
 
-/// Successful terminal output of [`JmapEmailQuery`].
+/// Successful output of [`jmap_email_query`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailQueryOutput {
     /// The fetched emails.
@@ -312,146 +276,84 @@ pub struct JmapEmailQueryOutput {
     pub position: u64,
     /// The state the query results were computed at.
     pub query_state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the combined `Email/query` + `Email/get` operation.
-pub struct JmapEmailQuery {
-    state: State,
-}
+/// Queries emails and fetches the ones found in the same request
+/// (`Email/query` then `Email/get` on its `#ids`).
+pub async fn jmap_email_query<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    opts: JmapEmailQueryOptions,
+) -> Result<JmapEmailQueryOutput, JmapEmailQueryError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
 
-impl JmapEmailQuery {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        opts: JmapEmailQueryOptions,
-    ) -> Result<Self, JmapEmailQueryError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let query_args = EmailQueryArgs {
+        account_id: &account_id,
+        filter: opts.filter.as_ref(),
+        sort: opts.sort.as_deref(),
+        position: opts.position,
+        anchor: opts.anchor.as_deref(),
+        anchor_offset: opts.anchor_offset,
+        limit: opts.limit,
+        calculate_total: opts.calculate_total,
+        collapse_threads: opts.collapse_threads,
+    };
 
-        let query_args = EmailQueryArgs {
-            account_id: &account_id,
-            filter: opts.filter.as_ref(),
-            sort: opts.sort.as_deref(),
-            position: opts.position,
-            anchor: opts.anchor.as_deref(),
-            anchor_offset: opts.anchor_offset,
-            limit: opts.limit,
-            calculate_total: opts.calculate_total,
-            collapse_threads: opts.collapse_threads,
-        };
+    let mut batch = JmapBatch::new();
+    let query_id = batch.add(
+        "Email/query",
+        serde_json::to_value(&query_args).map_err(JmapEmailQueryError::ParseQueryResponse)?,
+    );
 
-        let mut batch = JmapBatch::new();
-        let query_id = batch.add(
-            "Email/query",
-            serde_json::to_value(&query_args).map_err(JmapEmailQueryError::ParseQueryResponse)?,
-        );
+    let get_args = EmailGetByRefArgs {
+        account_id: &account_id,
+        ids_ref: JmapResultReference {
+            result_of: &query_id,
+            name: "Email/query",
+            path: "/ids",
+        },
+        properties: opts.properties.as_deref(),
+    };
 
-        let get_args = EmailGetByRefArgs {
-            account_id: &account_id,
-            ids_ref: JmapResultReference {
-                result_of: &query_id,
-                name: "Email/query",
-                path: "/ids",
-            },
-            properties: opts.properties.as_deref(),
-        };
+    batch.add(
+        "Email/get",
+        serde_json::to_value(&get_args).map_err(JmapEmailQueryError::ParseQueryResponse)?,
+    );
 
-        batch.add(
-            "Email/get",
-            serde_json::to_value(&get_args).map_err(JmapEmailQueryError::ParseQueryResponse)?,
-        );
+    let request = batch.into_request(vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_MAIL_CAPABILITY.into(),
+    ]);
 
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
+    let response = jmap_send(io, http_auth, &session.api_url, &request).await?;
+    let mut responses = response.method_responses.into_iter();
 
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
+    let query = responses
+        .next()
+        .ok_or(JmapEmailQueryError::MissingQueryResponse)?;
+    let query_args = jmap_method_args(query).map_err(JmapEmailQueryError::QueryMethod)?;
+    let query_response: EmailQueryResponse =
+        serde_json::from_str(query_args.get()).map_err(JmapEmailQueryError::ParseQueryResponse)?;
 
-impl JmapCoroutine for JmapEmailQuery {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailQueryOutput, JmapEmailQueryError>;
+    let get = responses
+        .next()
+        .ok_or(JmapEmailQueryError::MissingGetResponse)?;
+    let get_args = jmap_method_args(get).map_err(JmapEmailQueryError::GetMethod)?;
+    let get_response: EmailGetResponse =
+        serde_json::from_str(get_args.get()).map_err(JmapEmailQueryError::ParseGetResponse)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
+    let (list, unparsed) = split_unparsed(get_response.list);
+    let emails = order_by_ids(list, &query_response.ids, |item| item.id.as_deref());
 
-                let mut responses = response.method_responses.into_iter();
-
-                let Some((query_name, query_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapEmailQueryError::MissingQueryResponse,
-                    ));
-                };
-
-                if query_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(query_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(JmapEmailQueryError::QueryMethod(
-                        err,
-                    )));
-                }
-
-                let query_response =
-                    match serde_json::from_str::<EmailQueryResponse>(query_args.get()) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return JmapCoroutineState::Complete(Err(
-                                JmapEmailQueryError::ParseQueryResponse(err),
-                            ));
-                        }
-                    };
-
-                let Some((get_name, get_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapEmailQueryError::MissingGetResponse,
-                    ));
-                };
-
-                if get_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(get_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(JmapEmailQueryError::GetMethod(err)));
-                }
-
-                match serde_json::from_str::<EmailGetResponse>(get_args.get()) {
-                    Ok(r) => {
-                        let (list, unparsed) = split_unparsed(r.list);
-                        let emails =
-                            order_by_ids(list, &query_response.ids, |item| item.id.as_deref());
-
-                        JmapCoroutineState::Complete(Ok(JmapEmailQueryOutput {
-                            emails,
-                            unparsed,
-                            not_found: r.not_found,
-                            total: query_response.total,
-                            position: query_response.position,
-                            query_state: query_response.query_state,
-                            keep_alive,
-                        }))
-                    }
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapEmailQueryError::ParseGetResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapEmailQueryOutput {
+        emails,
+        unparsed,
+        not_found: get_response.not_found,
+        total: query_response.total,
+        position: query_response.position,
+        query_state: query_response.query_state,
+    })
 }
 
 #[derive(Serialize)]

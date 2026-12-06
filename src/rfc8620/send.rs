@@ -1,82 +1,58 @@
-//! Base coroutine all higher-level JMAP coroutines delegate to: serialises a
-//! [`JmapRequest`] as JSON, runs an HTTP/1.1 POST, and deserialises the
-//! [`JmapResponse`] body.
+//! The exchange every JMAP method coroutine runs: [`jmap_send`] serialises a
+//! [`JmapRequest`] as JSON, POSTs it to the API URL with one `HttpSend`,
+//! and deserialises the [`JmapResponse`] body.
 //!
-//! 3xx redirects surface as [`JmapSendError::UnexpectedRedirect`];
-//! redirect-aware coroutines resume [`Http11Send`] directly instead.
-//!
-//! [`JmapRequest`]: crate::rfc8620::request::JmapRequest
-//! [`JmapResponse`]: crate::rfc8620::request::JmapResponse
+//! A 3xx response fails with [`JmapSendError::UnexpectedRedirect`]: an API
+//! call follows no redirect.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::{request::JmapBatch, send::JmapSend},
+//!     client::{JmapClient, JmapClientStd},
+//!     rfc8620::request::JmapBatch,
 //! };
 //! use secrecy::SecretString;
 //! use serde_json::json;
 //! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
+//! let url: Url = "https://api.example.com/".parse().unwrap();
+//! let auth = SecretString::from("Bearer xyz");
+//! let opts = Default::default();
+//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
 //!
 //! let mut batch = JmapBatch::new();
 //! batch.add("Email/get", json!({ "accountId": "a1", "ids": null }));
 //! let request = batch.into_request(vec!["urn:ietf:params:jmap:core".into()]);
+//! let response = client.send_raw(request).unwrap();
 //!
-//! let api_url: Url = "https://api.example.com/jmap/".parse().unwrap();
-//! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine = JmapSend::new(&auth, &api_url, request).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{:?}", out.response);
+//! println!("{:?}", response.method_responses);
 //! ```
 
+use core::fmt;
+
+use alloc::{boxed::Box, string::String, vec::Vec};
+
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc9110::{
-        request::HttpRequest,
-        send::{HttpSendOutput, HttpSendYield},
-    },
-    rfc9112::send::{Http11Send, Http11SendError},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
+use serde_json::value::RawValue;
 use thiserror::Error;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    rfc8620::{
-        error::JmapRequestError,
-        request::{JmapRequest, JmapResponse},
-    },
+use crate::rfc8620::{
+    JmapUrlLog,
+    error::{JmapMethodError, JmapRequestError},
+    request::{JmapBatch, JmapRequest, JmapResponse},
 };
 
 /// Failure causes during the JMAP send flow.
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum JmapSendError {
     /// The server answered with a non-2xx status.
     #[error("JMAP send failed: HTTP {0}")]
@@ -89,12 +65,12 @@ pub enum JmapSendError {
         /// The problem the response body names.
         error: JmapRequestError,
     },
-    /// The server answered with an unexpected redirect.
-    #[error("JMAP send failed: unexpected redirect")]
-    UnexpectedRedirect,
-    /// The inner HTTP/1.1 send coroutine failed.
+    /// The server answered with a redirect, to this URL.
+    #[error("JMAP send failed: unexpected redirect to {}", JmapUrlLog(.0.as_str()))]
+    UnexpectedRedirect(Url),
+    /// The HTTP exchange failed.
     #[error("JMAP send failed: {0}")]
-    Send(#[from] Http11SendError),
+    Send(#[from] HttpSendError),
     /// The request could not be serialized.
     #[error("JMAP send failed: serialize request: {0}")]
     SerializeRequest(#[source] serde_json::Error),
@@ -103,110 +79,162 @@ pub enum JmapSendError {
     ParseResponse(#[source] serde_json::Error),
 }
 
-/// Successful terminal output of the [`JmapSend`] coroutine.
-#[derive(Clone, Debug)]
-pub struct JmapSendOutput {
-    /// The parsed JMAP response.
-    pub response: JmapResponse,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
-}
-
-/// I/O-free coroutine sending one JMAP API request and parsing its response.
-pub struct JmapSend {
-    state: State,
-}
-
-impl JmapSend {
-    /// Serialises `request` as JSON and builds an HTTP POST to `api_url`
-    /// with the bearer token from `http_auth`.
-    pub fn new(
-        http_auth: &SecretString,
-        api_url: &Url,
-        request: JmapRequest,
-    ) -> Result<Self, JmapSendError> {
-        let body = serde_json::to_vec(&request).map_err(JmapSendError::SerializeRequest)?;
-
-        let mut http_request = HttpRequest::get(api_url.clone())
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header("Authorization", http_auth.expose_secret())
-            .body(body);
-
-        http_request.method = "POST".into();
-
-        debug!("prepare request to send");
-        trace!(
-            "api url: {}://{}{}",
-            api_url.scheme(),
-            api_url.host_str().unwrap_or_default(),
-            api_url.path(),
-        );
-
-        Ok(Self {
-            state: State::Send(Http11Send::new(http_request)),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapSend {
-    type Yield = JmapYield;
-    type Return = Result<JmapSendOutput, JmapSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => match send.resume(arg) {
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    JmapCoroutineState::Yielded(JmapYield::WantsRead)
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes))
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { .. }) => {
-                    JmapCoroutineState::Complete(Err(JmapSendError::UnexpectedRedirect))
-                }
-                HttpCoroutineState::Complete(Err(err)) => {
-                    JmapCoroutineState::Complete(Err(err.into()))
-                }
-                HttpCoroutineState::Complete(Ok(HttpSendOutput {
-                    response,
-                    keep_alive,
-                    ..
-                })) => {
-                    if !response.status.is_success() {
-                        let status = *response.status;
-                        let err = match JmapRequestError::from_body(&response.body) {
-                            Some(error) => JmapSendError::Request { status, error },
-                            None => JmapSendError::HttpStatus(status),
-                        };
-                        return JmapCoroutineState::Complete(Err(err));
-                    }
-
-                    match serde_json::from_slice::<JmapResponse>(&response.body) {
-                        Ok(response) => JmapCoroutineState::Complete(Ok(JmapSendOutput {
-                            response,
-                            keep_alive,
-                        })),
-                        Err(err) => {
-                            JmapCoroutineState::Complete(Err(JmapSendError::ParseResponse(err)))
-                        }
-                    }
-                }
-            },
+impl fmt::Debug for JmapSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => f.debug_tuple("HttpStatus").field(status).finish(),
+            Self::Request { status, error } => f
+                .debug_struct("Request")
+                .field("status", status)
+                .field("error", error)
+                .finish(),
+            Self::UnexpectedRedirect(url) => f
+                .debug_tuple("UnexpectedRedirect")
+                .field(&JmapUrlLog(url.as_str()))
+                .finish(),
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+            Self::SerializeRequest(err) => f.debug_tuple("SerializeRequest").field(err).finish(),
+            Self::ParseResponse(err) => f.debug_tuple("ParseResponse").field(err).finish(),
         }
     }
 }
 
-enum State {
-    Send(Http11Send),
+/// Sends `request` to `api_url` with the `Authorization` value `http_auth`,
+/// and parses the JMAP response.
+pub async fn jmap_send<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    api_url: &Url,
+    request: &JmapRequest,
+) -> Result<JmapResponse, JmapSendError> {
+    let body = serde_json::to_vec(request).map_err(JmapSendError::SerializeRequest)?;
+
+    let mut http_request = HttpRequest::get(api_url.clone())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Authorization", http_auth.expose_secret())
+        .body(body);
+
+    http_request.method = "POST".into();
+
+    debug!("send JMAP request");
+    trace!("api url: {}", JmapUrlLog(api_url.as_str()));
+
+    let response = http_send(io, HttpSendParams::new(http_request)).await?;
+
+    if let Some(redirect) = HttpRedirect::from_response(api_url, &response) {
+        return Err(JmapSendError::UnexpectedRedirect(redirect.url));
+    }
+
+    if !response.status.is_success() {
+        return Err(jmap_status_error(&response));
+    }
+
+    serde_json::from_slice(&response.body).map_err(JmapSendError::ParseResponse)
+}
+
+/// Why one method call failed: the exchange, a response missing, or the
+/// error the server answered the call with.
+///
+/// Every error of a coroutine making one call converts from it (see
+/// [`jmap_call_error`]).
+#[derive(Debug)]
+pub(crate) enum JmapCallError {
+    /// The response carried no method response.
+    MissingResponse,
+    /// The exchange failed.
+    Send(JmapSendError),
+    /// The server answered the call with a method error.
+    Method(JmapMethodError),
+}
+
+/// Converts [`JmapCallError`] into errors carrying the variants
+/// `MissingResponse`, `Send` and `Method`.
+macro_rules! jmap_call_error {
+    ($($error:ty),* $(,)?) => {
+        $(
+            impl From<$crate::rfc8620::send::JmapCallError> for $error {
+                fn from(err: $crate::rfc8620::send::JmapCallError) -> Self {
+                    match err {
+                        $crate::rfc8620::send::JmapCallError::MissingResponse => {
+                            Self::MissingResponse
+                        }
+                        $crate::rfc8620::send::JmapCallError::Send(err) => Self::Send(err),
+                        $crate::rfc8620::send::JmapCallError::Method(err) => Self::Method(err),
+                    }
+                }
+            }
+        )*
+    };
+}
+
+pub(crate) use jmap_call_error;
+
+/// A request holding the one call `method`, its arguments `args`.
+pub(crate) fn jmap_request_one<A: Serialize>(
+    method: impl Into<String>,
+    capabilities: Vec<String>,
+    args: &A,
+) -> Result<JmapRequest, serde_json::Error> {
+    let args = serde_json::to_value(args)?;
+    let mut batch = JmapBatch::new();
+    batch.add(method, args);
+    Ok(batch.into_request(capabilities))
+}
+
+/// Sends `request` and gives the arguments of its first method response.
+pub(crate) async fn jmap_send_one<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    api_url: &Url,
+    request: &JmapRequest,
+) -> Result<Box<RawValue>, JmapCallError> {
+    let response = jmap_send(io, http_auth, api_url, request).await;
+    let response = response.map_err(JmapCallError::Send)?;
+    let mut responses = response.method_responses.into_iter();
+    let first = responses.next().ok_or(JmapCallError::MissingResponse)?;
+    jmap_method_args(first).map_err(JmapCallError::Method)
+}
+
+/// The error a non-2xx answer to a JMAP request reads as: the problem its
+/// body names (RFC 7807), or its status.
+pub(crate) fn jmap_status_error(response: &HttpResponse) -> JmapSendError {
+    let status = *response.status;
+
+    match JmapRequestError::from_body(&response.body) {
+        Some(error) => JmapSendError::Request { status, error },
+        None => JmapSendError::HttpStatus(status),
+    }
+}
+
+/// The arguments of one method response, or the error the server answered
+/// the call with.
+pub(crate) fn jmap_method_args(
+    (name, args, _): (String, Box<RawValue>, String),
+) -> Result<Box<RawValue>, JmapMethodError> {
+    if name == "error" {
+        let err = serde_json::from_str(args.get()).unwrap_or_else(JmapMethodError::unreadable);
+        return Err(err);
+    }
+
+    Ok(args)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString, vec, vec::Vec};
+    use alloc::{string::ToString, vec};
 
-    use crate::rfc8620::request::JmapBatch;
-    use crate::rfc8620::send::*;
+    use io_http::{
+        coroutine::{Http, HttpOutput},
+        rfc9112::send::Http11SendError,
+    };
+
+    use crate::{
+        rfc8620::{request::JmapBatch, send::*},
+        script::*,
+    };
+
+    const IO: Io<Http> = Io::new();
 
     fn make_auth() -> SecretString {
         SecretString::from("Bearer test")
@@ -222,65 +250,57 @@ mod tests {
         batch.into_request(vec!["urn:ietf:params:jmap:core".to_string()])
     }
 
-    fn make_response_body() -> Vec<u8> {
+    fn make_response_body() -> &'static [u8] {
         br#"{
             "methodResponses": [["Mailbox/get", {"list":[],"notFound":[],"state":"s1"}, "c0"]],
             "sessionState": "s1"
         }"#
-        .to_vec()
     }
 
-    fn build_http_reply(status: u16, body: &[u8]) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            status,
-            body.len()
-        );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body);
-        bytes
+    fn run(reply: HttpOutput<'static>) -> Result<JmapResponse, JmapSendError> {
+        let (auth, url, request) = (make_auth(), make_url(), make_request());
+        script(jmap_send(IO, &auth, &url, &request), vec![reply]).output
     }
 
     #[test]
     fn success_returns_ok() {
-        let mut cor = JmapSend::new(&make_auth(), &make_url(), make_request()).unwrap();
+        let response = run(ok(make_response_body())).unwrap();
+        assert_eq!(response.method_responses.len(), 1);
+        assert_eq!(response.session_state, "s1");
+    }
 
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
+    #[test]
+    fn request_is_a_json_post_with_the_credential() {
+        let (auth, url, request) = (make_auth(), make_url(), make_request());
+        let run = script(
+            jmap_send(IO, &auth, &url, &request),
+            vec![ok(make_response_body())],
+        );
+        let wire = run.wire();
 
-        let reply = build_http_reply(200, &make_response_body());
-        let out = expect_complete_ok(&mut cor, &reply);
-        assert_eq!(out.response.method_responses.len(), 1);
-        assert_eq!(out.response.session_state, "s1");
+        assert!(wire.starts_with("POST /jmap/ HTTP/1.1\r\n"), "{wire}");
+        assert!(
+            wire.contains("\r\nAuthorization: Bearer test\r\n"),
+            "{wire}"
+        );
+        assert!(wire.contains("\"Mailbox/get\""), "{wire}");
     }
 
     #[test]
     fn http_error_returns_status() {
-        let mut cor = JmapSend::new(&make_auth(), &make_url(), make_request()).unwrap();
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
-        let err = expect_complete_err(&mut cor, reply);
+        let err = run(send(401, b"")).unwrap_err();
         assert!(matches!(err, JmapSendError::HttpStatus(401)));
     }
 
     #[test]
     fn problem_details_return_request_error() {
-        let mut cor = JmapSend::new(&make_auth(), &make_url(), make_request()).unwrap();
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{
             "type": "urn:ietf:params:jmap:error:limit",
             "limit": "maxCallsInRequest",
             "status": 400,
             "detail": "Too many calls"
         }"#;
-        let reply = build_http_reply(400, body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let err = run(send(400, body)).unwrap_err();
         assert!(matches!(
             &err,
             JmapSendError::Request {
@@ -296,47 +316,63 @@ mod tests {
 
     #[test]
     fn problem_outside_the_jmap_namespace_returns_status() {
-        let mut cor = JmapSend::new(&make_auth(), &make_url(), make_request()).unwrap();
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
         let body = br#"{"type": "about:blank", "status": 401, "title": "Unauthorized"}"#;
-        let reply = build_http_reply(401, body);
-        let err = expect_complete_err(&mut cor, &reply);
+        let err = run(send(401, body)).unwrap_err();
         assert!(matches!(err, JmapSendError::HttpStatus(401)));
     }
 
     #[test]
     fn redirect_returns_unexpected_redirect() {
-        let mut cor = JmapSend::new(&make_auth(), &make_url(), make_request()).unwrap();
+        let location = "https://other.example.com/jmap/";
+        let err = run(send_with(301, &[("Location", location)])).unwrap_err();
+        assert!(matches!(
+            err,
+            JmapSendError::UnexpectedRedirect(url) if url.as_str() == location
+        ));
+    }
 
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
+    #[test]
+    fn redirect_error_keeps_no_userinfo_nor_query() {
+        let location = "https://alice:hunter2@other.example.com/jmap/?token=s3cr3t";
+        let err = run(send_with(301, &[("Location", location)])).unwrap_err();
+        let message = err.to_string();
 
-        let reply = b"HTTP/1.1 301 Moved\r\nLocation: https://other.example.com/jmap/\r\nContent-Length: 0\r\n\r\n";
-        let err = expect_complete_err(&mut cor, reply);
-        assert!(matches!(err, JmapSendError::UnexpectedRedirect));
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
+
+        let debug = alloc::format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(
+            matches!(&err, JmapSendError::UnexpectedRedirect(url) if url.as_str() == location),
+            "{err:?}"
+        );
     }
 
     #[test]
     fn invalid_json_returns_parse_error() {
-        let mut cor = JmapSend::new(&make_auth(), &make_url(), make_request()).unwrap();
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = build_http_reply(200, b"{not json");
-        let err = expect_complete_err(&mut cor, &reply);
+        let err = run(ok(b"{not json")).unwrap_err();
         assert!(matches!(err, JmapSendError::ParseResponse(_)));
+    }
+
+    #[test]
+    fn host_failure_returns_send_error() {
+        let err = run(fail(HttpSendError::Send(Http11SendError::Eof))).unwrap_err();
+        assert!(matches!(
+            err,
+            JmapSendError::Send(HttpSendError::Send(Http11SendError::Eof))
+        ));
     }
 
     #[test]
     fn request_host_keeps_the_port() {
         let url = "https://api.example.com:8443/jmap/".parse().unwrap();
-        let mut cor = JmapSend::new(&make_auth(), &url, make_request()).unwrap();
-        let bytes = expect_wants_write(&mut cor, None);
-        let req = core::str::from_utf8(&bytes).unwrap().to_ascii_lowercase();
+        let (auth, request) = (make_auth(), make_request());
+        let run = script(
+            jmap_send(IO, &auth, &url, &request),
+            vec![ok(make_response_body())],
+        );
+        let req = run.wire().to_ascii_lowercase();
         assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
     }
 
@@ -347,33 +383,5 @@ mod tests {
         let b = batch.add("B", serde_json::json!({}));
         assert_eq!(a, "c0");
         assert_eq!(b, "c1");
-    }
-
-    fn expect_wants_write(cor: &mut JmapSend, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut JmapSend) {
-        match cor.resume(None) {
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut JmapSend, reply: &[u8]) -> JmapSendOutput {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut JmapSend, reply: &[u8]) -> JmapSendError {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }
