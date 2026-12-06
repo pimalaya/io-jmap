@@ -20,8 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, and the `anyhow` dependency: an application picks its TLS provider on pimalaya-stream. `default` is now `["client", "std"]`; `client` pulls io-free, `std` io-http's `std` and pimalaya-stream with `net`.
 - **BREAKING**: Removed `JmapSessionGetError::NoPrimaryMailAccount`, which nothing constructed: a method needing an account fails with its own `Account(JmapSessionAccountError)`.
 - **BREAKING**: `JmapClientStdConnectOptions` gains `read_timeout`, 60 s by default (io-http's `HTTP_READ_TIMEOUT`); a caller building the options as a struct literal adds the field or `..Default::default()`.
-- An error carrying a URL (the `UnexpectedRedirect` of `JmapSessionGetError`, `JmapSendError`, `JmapBlobUploadError` and `JmapBlobDownloadError`, the `InvalidUrl` of `JmapEventSourceError`) shows it without its userinfo, query and fragment in its message and in its `Debug`, as the logs do; the fields keep the full URL. The `Debug` of `JmapSession` (and so of `JmapClientStd`) shows its `apiUrl`, `downloadUrl`, `uploadUrl` and `eventSourceUrl` the same way, a server being free to put a token in them.
+- An error carrying a URL (the `UnexpectedRedirect` of `JmapSessionGetError`, `JmapSendError`, `JmapBlobUploadError` and `JmapBlobDownloadError`, the `InvalidUrl` of `JmapEventSourceError`) shows it through io-http's `HttpUrlLog` in its message and in its `Debug`, as the logs do: its userinfo marked `[REDACTED]@`, its query values redacted behind their keys, no fragment; the fields keep the full URL. The `Debug` of `JmapSession` (and so of `JmapClientStd`) shows its `apiUrl`, `downloadUrl`, `uploadUrl` and `eventSourceUrl` the same way, a server being free to put a token in them.
 - `JmapEventSource` is `#[must_use]`: dropped unclosed, its connection stays busy until the host closes it. `JmapClientStd` keeps a watch on the sources its `event_source_open` gave, and closes the stream of one dropped unclosed before its next request runs.
+- **BREAKING**: `JmapClient::send_raw` and `JmapClientAsync::send_raw` are now `raw`, the name of every passthrough in the family: write `client.raw(request)`.
+- **BREAKING**: `jmap_session_get` asks io-http's `HttpRedirectDecide` before following a redirect, proposing `FollowWithAuth` on the same origin and `Stop` on another, and follows as the host decides (a cross-origin follow carrying the credential only on `FollowWithAuth`), five times at most whatever the host answers. Its vocabulary is bounded by `Yields<HttpSend> + Yields<HttpRedirectDecide>`, which io-http's `Http` satisfies; a host delegating to io-http's layer sees no change in behaviour. A host matching the requests of `Http` exhaustively adds the `RedirectDecide` arm.
+- The `client` module builds under the `client` feature with no std: the `JmapClient` and `JmapClientAsync` pair, `JmapClientError` and `IO` need neither pimalaya-stream nor std; `JmapClientStd` and `JmapClientStdConnectOptions` stay under `std`. io-http is now a dependency of the bare crate (with no feature, no_std), whose `HttpUrlLog` shows the URLs of `JmapSession`'s `Debug`.
 
 ### Added
 
@@ -31,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `client::IO`, the vocabulary token every client method runs with.
 - `JmapClient::max_blob_len` and `context`, provided methods of the trait pair: the bound of `blob_download` (io-http's `HTTP_DEFAULT_MAX_BODY_LEN` unless an implementation sets its own), and a copy of the session and credential a method's coroutine borrows.
 - `JmapClientError::http_send_error`, the `HttpSendError` an exchange failed with, found through the source chain: a caller tells a network failure (and a connection never opened, `Connect`, from one lost, `Net`) from a refusal whatever the method. A request refused before any byte of it was sent (`HttpSendError::is_refused`: an unsupported scheme, a URL with no host, a head that cannot be serialised) gives `None`.
+
+### Fixed
+
+- `JmapClientStd` offers `http/1.1` through ALPN by default, as io-http's `HttpClientStd` does: it copied the empty `tls.rustls.alpn` of the default options into its layer, offering no protocol. A non-empty `tls.rustls.alpn` still replaces it.
+- `cargo build --no-default-features --all-targets` builds: each integration test declares the feature it needs.
 
 ## [0.11.1] - 2026-11-24
 

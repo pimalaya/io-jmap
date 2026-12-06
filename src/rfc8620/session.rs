@@ -5,12 +5,13 @@ use core::fmt::{self, Write};
 
 use alloc::{collections::BTreeMap, string::String};
 
+use io_http::rfc3986::redact::HttpUrlLog;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use url::{ParseError, Url};
 
-use crate::rfc8620::{JMAP_CORE_CAPABILITY, JmapCoreCapability, JmapUrlLog};
+use crate::rfc8620::{JMAP_CORE_CAPABILITY, JmapCoreCapability};
 
 /// The JMAP session object returned by the well-known URL (RFC 8620 §2).
 ///
@@ -47,10 +48,10 @@ impl fmt::Debug for JmapSession {
             .field("accounts", &self.accounts)
             .field("primary_accounts", &self.primary_accounts)
             .field("capabilities", &self.capabilities)
-            .field("api_url", &JmapUrlLog(self.api_url.as_str()))
-            .field("download_url", &JmapUrlLog(&self.download_url))
-            .field("upload_url", &JmapUrlLog(&self.upload_url))
-            .field("event_source_url", &JmapUrlLog(&self.event_source_url))
+            .field("api_url", &HttpUrlLog(self.api_url.as_str()))
+            .field("download_url", &HttpUrlLog(&self.download_url))
+            .field("upload_url", &HttpUrlLog(&self.upload_url))
+            .field("event_source_url", &HttpUrlLog(&self.event_source_url))
             .field("state", &self.state)
             .finish()
     }
@@ -242,6 +243,7 @@ mod tests {
 
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(debug.contains("https://api.example.com/jmap/"), "{debug}");
+        let shown = "https://[REDACTED]@api.example.com/jmap/?token=[REDACTED]";
+        assert!(debug.contains(shown), "{debug}");
     }
 }

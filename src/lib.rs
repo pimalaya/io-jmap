@@ -78,12 +78,14 @@
 //! ## Features
 //!
 //! The vocabulary (capabilities, the session, request and error objects
-//! and the data types) is always compiled, and so are the `ical` and
-//! `vcard` conversions under their own feature. `client`, on by default,
-//! adds the coroutines, the `Foo/set` patches built from a conversion,
-//! and io-free, io-http, log and secrecy. `std`, on by default, adds the
-//! blocking client on pimalaya-stream's network host; it picks no TLS
-//! provider, the application enables one on pimalaya-stream.
+//! and the data types) is always compiled, with io-http's no_std core for
+//! the URLs it shows redacted, and so are the `ical` and `vcard`
+//! conversions under their own feature. `client`, on by default, adds the
+//! coroutines, the `Foo/set` patches built from a conversion, the client
+//! trait pair, and io-free, io-http's `client` feature, log and secrecy.
+//! `std`, on by default, adds the blocking client on pimalaya-stream's
+//! network host; it picks no TLS provider, the application enables one
+//! on pimalaya-stream.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -109,11 +111,12 @@
 //! vCard (RFC 9555), and `ical` an iCalendar object to a CalendarEvent,
 //! taking it already parsed so the caller bounds untrusted input.
 //!
-//! The optional [`client`] module (`std` feature) spans the RFC modules
-//! and therefore lives at the crate root: the [`JmapClient`] and
+//! The optional [`client`] module (`client` feature) spans the RFC
+//! modules and therefore lives at the crate root: the [`JmapClient`] and
 //! [`JmapClientAsync`] trait pair, every method a default over one `run`
-//! an application implements on its own host, and [`JmapClientStd`], the
-//! blocking implementation over io-http's layer.
+//! an application implements on its own host, and, under `std`,
+//! [`JmapClientStd`], the blocking implementation over io-http's
+//! `HttpClientStd`.
 //!
 //! [`JmapClient`]: client::JmapClient
 //! [`JmapClientAsync`]: client::JmapClientAsync
@@ -146,7 +149,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod calendars;
-#[cfg(feature = "std")]
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
 pub mod rfc8620;
 pub mod rfc8621;

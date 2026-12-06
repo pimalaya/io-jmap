@@ -2,10 +2,16 @@
 //! either `/.well-known/jmap` (for a base URL) or the supplied URL directly,
 //! returning the parsed [`JmapSession`].
 //!
-//! A redirect keeping the scheme, host and port is followed, with the same
-//! credential, [`JMAP_SESSION_MAX_REDIRECTS`] times at most; any other
-//! fails with [`JmapSessionGetError::UnexpectedRedirect`], the credential
-//! never sent to another origin.
+//! A redirect belongs to the discovery: each one asks io-http's
+//! [`HttpRedirectDecide`] through [`http_redirect_follow`], proposing to
+//! follow with the credential when it keeps the scheme, host and port, and
+//! to stop otherwise. A host delegating to io-http's layer gets that
+//! proposal: a same-origin redirect is followed, any other fails with
+//! [`JmapSessionGetError::UnexpectedRedirect`], the credential never sent
+//! to another origin. A host answering the request itself decides, a
+//! cross-origin follow carrying the credential only on
+//! [`HttpRedirectDecision::FollowWithAuth`]. Whatever it decides, the
+//! coroutine follows [`JMAP_SESSION_MAX_REDIRECTS`] redirects at most.
 //!
 //! # Example
 //!
@@ -26,8 +32,12 @@
 use core::fmt;
 
 use io_free::{io::Io, vocab::Yields};
+use io_http::rfc3986::redact::HttpUrlLog;
 use io_http::{
-    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    coroutine::{
+        HttpRedirectDecide, HttpRedirectDecision, HttpSend, HttpSendError, HttpSendParams,
+        http_redirect_follow, http_send,
+    },
     rfc9110::{request::HttpRequest, send::HttpRedirect},
 };
 use log::{debug, trace};
@@ -35,7 +45,7 @@ use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use url::Url;
 
-use crate::rfc8620::{JmapUrlLog, session::JmapSession};
+use crate::rfc8620::session::JmapSession;
 
 /// How many redirects [`jmap_session_get`] follows.
 pub const JMAP_SESSION_MAX_REDIRECTS: usize = 5;
@@ -46,10 +56,10 @@ pub enum JmapSessionGetError {
     /// The server answered with a non-2xx status.
     #[error("JMAP session-get failed: HTTP {0}")]
     HttpStatus(u16),
-    /// The server redirected to another origin, or past
-    /// [`JMAP_SESSION_MAX_REDIRECTS`]: this URL is the redirect not
-    /// followed.
-    #[error("JMAP session-get failed: unexpected redirect to {}", JmapUrlLog(.0.as_str()))]
+    /// The server redirected and the host decided to stop (by default on
+    /// another origin), or past [`JMAP_SESSION_MAX_REDIRECTS`]: this URL is
+    /// the redirect not followed.
+    #[error("JMAP session-get failed: unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed.
     #[error("JMAP session-get failed: {0}")]
@@ -65,7 +75,7 @@ impl fmt::Debug for JmapSessionGetError {
             Self::HttpStatus(status) => f.debug_tuple("HttpStatus").field(status).finish(),
             Self::UnexpectedRedirect(url) => f
                 .debug_tuple("UnexpectedRedirect")
-                .field(&JmapUrlLog(url.as_str()))
+                .field(&HttpUrlLog(url.as_str()))
                 .finish(),
             Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
             Self::ParseSession(err) => f.debug_tuple("ParseSession").field(err).finish(),
@@ -78,12 +88,20 @@ impl fmt::Debug for JmapSessionGetError {
 /// `url` is either a base URL for discovery (`https://mail.example.com`,
 /// triggering `GET /.well-known/jmap`) or a direct session endpoint
 /// (`https://api.example.com/jmap/session/`, used as-is).
-pub async fn jmap_session_get<V: Yields<HttpSend>>(
+///
+/// A redirect asks [`HttpRedirectDecide`], proposing
+/// [`HttpRedirectDecision::FollowWithAuth`] on the same origin and
+/// [`HttpRedirectDecision::Stop`] on another, and is followed as the host
+/// decides, [`JMAP_SESSION_MAX_REDIRECTS`] times at most.
+pub async fn jmap_session_get<V>(
     io: Io<V>,
     http_auth: &SecretString,
     url: &Url,
-) -> Result<JmapSession, JmapSessionGetError> {
-    let mut session_url = match url.path() {
+) -> Result<JmapSession, JmapSessionGetError>
+where
+    V: Yields<HttpSend> + Yields<HttpRedirectDecide>,
+{
+    let session_url = match url.path() {
         "" | "/" => {
             let mut url = url.clone();
             url.set_path("/.well-known/jmap");
@@ -92,26 +110,31 @@ pub async fn jmap_session_get<V: Yields<HttpSend>>(
         _ => url.clone(),
     };
 
+    let request = HttpRequest::get(session_url)
+        .header("Accept", "application/json")
+        .header("Authorization", http_auth.expose_secret());
+
+    let mut send = HttpSendParams::new(request);
     let mut redirects = 0;
 
     loop {
         debug!("fetch JMAP session");
-        trace!("session url: {}", JmapUrlLog(session_url.as_str()));
+        trace!("session url: {}", HttpUrlLog(send.request.url.as_str()));
 
-        let request = HttpRequest::get(session_url.clone())
-            .header("Accept", "application/json")
-            .header("Authorization", http_auth.expose_secret());
+        let response = http_send(io, send.clone()).await?;
 
-        let response = http_send(io, HttpSendParams::new(request)).await?;
+        if let Some(redirect) = HttpRedirect::from_response(&send.request.url, &response) {
+            if redirects < JMAP_SESSION_MAX_REDIRECTS {
+                let next = http_redirect_follow(io, &send, &response, jmap_session_redirect).await;
 
-        if let Some(redirect) = HttpRedirect::from_response(&session_url, &response) {
-            if !redirect.same_origin || redirects == JMAP_SESSION_MAX_REDIRECTS {
-                return Err(JmapSessionGetError::UnexpectedRedirect(redirect.url));
+                if let Some(next) = next {
+                    redirects += 1;
+                    send = next;
+                    continue;
+                }
             }
 
-            redirects += 1;
-            session_url = redirect.url;
-            continue;
+            return Err(JmapSessionGetError::UnexpectedRedirect(redirect.url));
         }
 
         if !response.status.is_success() {
@@ -119,6 +142,16 @@ pub async fn jmap_session_get<V: Yields<HttpSend>>(
         }
 
         return serde_json::from_slice(&response.body).map_err(JmapSessionGetError::ParseSession);
+    }
+}
+
+/// What [`jmap_session_get`] proposes for `redirect`: to follow it with the
+/// credential when it keeps the origin, to stop otherwise.
+fn jmap_session_redirect(redirect: &HttpRedirect) -> HttpRedirectDecision {
+    if redirect.same_origin {
+        HttpRedirectDecision::FollowWithAuth
+    } else {
+        HttpRedirectDecision::Stop
     }
 }
 
@@ -281,5 +314,135 @@ mod tests {
             matches!(&err, JmapSessionGetError::UnexpectedRedirect(url) if url.password() == Some("hunter2")),
             "{err:?}"
         );
+    }
+
+    /// The authorization header values `run` sent, one per request.
+    fn auths(run: &Run<Result<JmapSession, JmapSessionGetError>>) -> Vec<Option<String>> {
+        let requests = run.requests();
+        let auths = requests.iter().map(|request| {
+            let auth = request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Authorization");
+            auth.map(|(_, value)| value.clone())
+        });
+        auths.collect()
+    }
+
+    #[test]
+    fn redirects_ask_the_host_proposing_by_origin() {
+        let replies = vec![redirect("/jmap/session"), ok(session_json())];
+        let run = session_get(&make_url(), replies);
+        let decides = run.decides();
+        assert_eq!(decides.len(), 1);
+        assert!(decides[0].same_origin);
+        assert_eq!(decides[0].proposed, HttpRedirectDecision::FollowWithAuth);
+
+        let location = "https://www.example.com/.well-known/jmap";
+        let run = session_get(&make_url(), vec![redirect(location)]);
+        let decides = run.decides();
+        assert_eq!(decides.len(), 1);
+        assert!(!decides[0].same_origin);
+        assert_eq!(decides[0].proposed, HttpRedirectDecision::Stop);
+        assert_eq!(decides[0].to.as_str(), location);
+    }
+
+    #[test]
+    fn host_following_another_origin_with_auth_sends_the_credential() {
+        let location = "https://www.example.com/.well-known/jmap";
+        let follow = decide(HttpRedirectDecision::FollowWithAuth);
+        let replies = vec![redirect(location), follow, ok(session_json())];
+        let run = session_get(&make_url(), replies);
+
+        assert_eq!(run.output.as_ref().unwrap().username, "alice");
+        assert_eq!(
+            paths(&run),
+            [
+                "api.example.com/.well-known/jmap",
+                "www.example.com/.well-known/jmap"
+            ]
+        );
+
+        let auth = Some(String::from("Bearer test"));
+        assert_eq!(auths(&run), [auth.clone(), auth]);
+    }
+
+    #[test]
+    fn host_following_another_origin_without_auth_drops_the_credential() {
+        let location = "https://www.example.com/.well-known/jmap";
+        let follow = decide(HttpRedirectDecision::FollowWithoutAuth);
+        let replies = vec![redirect(location), follow, ok(session_json())];
+        let run = session_get(&make_url(), replies);
+
+        assert_eq!(run.output.as_ref().unwrap().username, "alice");
+        assert_eq!(auths(&run), [Some(String::from("Bearer test")), None]);
+    }
+
+    #[test]
+    fn host_stopping_a_same_origin_redirect_fails_it() {
+        let stop = decide(HttpRedirectDecision::Stop);
+        let run = session_get(&make_url(), vec![redirect("/jmap/session"), stop]);
+
+        assert!(matches!(
+            &run.output,
+            Err(JmapSessionGetError::UnexpectedRedirect(url)) if url.path() == "/jmap/session"
+        ));
+        assert_eq!(run.requests().len(), 1);
+    }
+
+    /// The bound holds whatever the host decides: five redirects are
+    /// followed, the sixth fails without asking.
+    #[test]
+    fn redirects_bounded_whatever_the_host_decides() {
+        let location = "https://www.example.com/.well-known/jmap";
+        let mut replies = Vec::new();
+
+        for _ in 0..5 {
+            replies.push(redirect(location));
+            replies.push(decide(HttpRedirectDecision::FollowWithAuth));
+        }
+
+        replies.push(redirect(location));
+        let run = session_get(&make_url(), replies);
+
+        assert!(matches!(
+            run.output,
+            Err(JmapSessionGetError::UnexpectedRedirect(_))
+        ));
+        assert_eq!(run.requests().len(), 6);
+        assert_eq!(run.decides().len(), 5);
+    }
+
+    /// io-http's layer replies what the coroutine proposed: a same-origin
+    /// redirect is followed, another is not, as before the decision.
+    #[test]
+    fn layer_answers_the_decision_with_the_proposal() {
+        let auth = SecretString::from("Bearer test");
+        let body = session_json();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let success = [head.as_bytes(), body].concat();
+
+        let same = b"HTTP/1.1 301 Moved\r\nLocation: /jmap/session\r\nContent-Length: 0\r\n\r\n";
+        let url = make_url();
+        let coroutine = jmap_session_get(IO, &auth, &url);
+        let (output, written) = layered(coroutine, &[same, &success]);
+        assert_eq!(output.unwrap().username, "alice");
+        let written = String::from_utf8(written).unwrap();
+        assert!(
+            written.contains("GET /jmap/session HTTP/1.1\r\n"),
+            "{written}"
+        );
+
+        let other = b"HTTP/1.1 302 Found\r\nLocation: https://www.example.com/.well-known/jmap\r\nContent-Length: 0\r\n\r\n";
+        let url = make_url();
+        let coroutine = jmap_session_get(IO, &auth, &url);
+        let (output, written) = layered(coroutine, &[other]);
+        assert!(matches!(
+            output,
+            Err(JmapSessionGetError::UnexpectedRedirect(url))
+                if url.host_str() == Some("www.example.com")
+        ));
+        let written = String::from_utf8(written).unwrap();
+        assert_eq!(written.matches("GET ").count(), 1, "{written}");
     }
 }

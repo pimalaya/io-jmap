@@ -22,7 +22,7 @@ This library is composed of 2 feature-gated layers:
 ## Features
 
 - **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn`s asking io-http's `HttpSend` and streaming requests, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: capabilities, session, request and error objects, data types.
-- **Session discovery**: resolves the JMAP session from a base URL or the well-known endpoint, following a redirect that stays on its origin (five at most) and returning any other.
+- **Session discovery**: resolves the JMAP session from a base URL or the well-known endpoint, following a redirect that stays on its origin (five at most), any other as the application decides.
 - **Core protocol**: batched method calls, generic get, set, query and changes flows, blob upload and download.
 - **Push notifications**: push subscription management and the streaming Event Source channel, read one state change at a time with its event id, resumable through `Last-Event-ID`.
 - **Mail**: mailboxes, emails, threads, identities, email submissions and vacation responses.

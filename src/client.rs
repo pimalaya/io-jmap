@@ -1,12 +1,13 @@
 //! # JMAP client surfaces
 //!
 //! Two traits and one implementation of them. [`JmapClient`] and
-//! [`JmapClientAsync`] carry the method surface: implement `run`, which
-//! pumps a coroutine over io-http's [`Http`] vocabulary against a
-//! transport, and the accessors to the session and the credential, and
-//! inherit every method. [`JmapClientStd`] is the opinionated blocking
-//! implementation: io-http's [`HttpClientStd`], an [`HttpLayer`] keeping
-//! one connection per origin over pimalaya-stream's [`NetHost`].
+//! [`JmapClientAsync`] carry the method surface (`client` feature, no
+//! std): implement `run`, which pumps a coroutine over io-http's [`Http`]
+//! vocabulary against a transport, and the accessors to the session and
+//! the credential, and inherit every method. [`JmapClientStd`] (`std`
+//! feature) is the opinionated blocking implementation: io-http's
+//! [`HttpClientStd`], an [`HttpLayer`] keeping one connection per origin
+//! over pimalaya-stream's [`NetHost`].
 //!
 //! Run [`JmapClient::session_get`] once (or build the client with
 //! [`JmapClientStd::connect`]) to read the session: the methods take the
@@ -38,18 +39,27 @@
 //!
 //! [`NetHost`]: pimalaya_stream::net::NetHost
 //! [`HttpLayer`]: io_http::layer::HttpLayer
+//! [`HttpClientStd`]: io_http::client::HttpClientStd
 
-use core::{fmt, future::Future, time::Duration};
+use core::future::Future;
+#[cfg(feature = "std")]
+use core::{fmt, time::Duration};
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
 
 use io_free::io::Io;
+#[cfg(feature = "std")]
 use io_http::{
     client::{HTTP_READ_TIMEOUT, HttpClient, HttpClientError, HttpClientStd},
-    coroutine::{Http, HttpSendError, http_stream_close},
+    coroutine::http_stream_close,
+};
+use io_http::{
+    coroutine::{Http, HttpSendError, http_send_error},
     rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
 };
+#[cfg(feature = "std")]
 use log::debug;
+#[cfg(feature = "std")]
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::SecretString;
 use thiserror::Error;
@@ -267,27 +277,14 @@ impl JmapClientError {
     /// `https`, a URL with no host, a head that cannot be serialised),
     /// which fails the same way when sent again.
     ///
-    /// It walks the source chain, so that a caller tells a network failure
-    /// from a refusal without matching every method's error.
+    /// It walks the source chain with io-http's [`http_send_error`], so
+    /// that a caller tells a network failure from a refusal without
+    /// matching every method's error.
     pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        let mut cur: Option<&(dyn core::error::Error + 'static)> = match self {
-            Self::Transport(err) => Some(err.as_ref()),
-            err => Some(err),
-        };
-
-        while let Some(err) = cur {
-            if let Some(err) = err.downcast_ref::<HttpSendError>() {
-                return (!err.is_refused()).then_some(err);
-            }
-
-            if let Some(HttpClientError::Send(err)) = err.downcast_ref::<HttpClientError>() {
-                return (!err.is_refused()).then_some(err);
-            }
-
-            cur = err.source();
+        match self {
+            Self::Transport(err) => http_send_error(err.as_ref()),
+            err => http_send_error(err),
         }
-
-        None
     }
 }
 
@@ -326,20 +323,47 @@ macro_rules! jmap_client_methods {
         /// Blocking JMAP method surface: implement [`run`], the session and
         /// credential accessors, and inherit every method.
         ///
-        /// [`JmapClientStd`] implements it over pimalaya-stream's
-        /// `NetHost`; a caller whose transport is its own (a platform HTTP
-        /// stack, a JNI upcall bridge, an in-memory test double) implements
-        /// the same few methods, answering `HttpSend` and the streaming
-        /// requests, and gets the rest.
+        /// [`JmapClientStd`] (`std` feature) implements it over io-http's
+        /// `HttpClientStd`; a caller whose transport is its own (a platform
+        /// HTTP stack, a JNI upcall bridge, an in-memory test double)
+        /// implements the same few methods, answering [`HttpSend`], the
+        /// streaming requests and [`HttpRedirectDecide`], and gets the
+        /// rest.
         ///
         /// [`run`] takes any future, as io-free pumps them: a coroutine of
         /// another vocabulary, or a future that is no coroutine at all,
         /// compiles and panics at its first resume. The methods below run
         /// over [`Http`].
         ///
+        /// The host stamps the network profile: a method asks with the
+        /// default [`NetProfile`], and a host serving several backends sets
+        /// the profile of the one whose coroutine it runs on each request
+        /// before answering it ([`HttpYield::set_profile`]).
+        ///
+        /// The coroutines read with no deadline of their own: [`run`]
+        /// bounds each read, as [`JmapClientStd`] does with the
+        /// `read_timeout` of its `HttpClientStd`, or a server gone silent
+        /// blocks the run for ever.
+        ///
+        /// A host hands a 3xx response back unchanged and never follows it
+        /// itself: every request carries the `Authorization` of
+        /// [`Self::http_auth`], which following would send to an origin
+        /// the coroutine never chose. A platform stack following redirects
+        /// by default must have that turned off. The session discovery
+        /// alone follows redirects, the protocol putting them there: it
+        /// asks [`HttpRedirectDecide`] first, proposing to follow with the
+        /// credential on the same origin and to stop on another, and the
+        /// host answers it to decide, or leaves it to io-http's layer,
+        /// which replies the proposal ([`Self::session_get`]). Any other
+        /// method reads a 3xx as an unexpected redirect.
+        ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
         /// [`run`]: Self::run
+        /// [`HttpSend`]: io_http::coroutine::HttpSend
+        /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
+        /// [`NetProfile`]: io_free::net::NetProfile
         pub trait JmapClient {
             /// Runs a coroutine over [`Http`] to completion, answering its
             /// requests against the transport.
@@ -374,9 +398,11 @@ macro_rules! jmap_client_methods {
             /// Runs [`jmap_session_get`] and keeps the discovered session.
             ///
             /// `url` is either a base URL for `/.well-known/jmap` discovery
-            /// or a direct session endpoint. A redirect keeping the origin is
-            /// followed, five times at most; any other fails with
-            /// `SessionGet(UnexpectedRedirect)`.
+            /// or a direct session endpoint. A redirect asks the host to
+            /// decide (`HttpRedirectDecide`), proposing to follow it with the
+            /// credential when it keeps the origin and to stop otherwise, and
+            /// is followed as decided, five times at most; one not followed
+            /// fails with `SessionGet(UnexpectedRedirect)`.
             fn session_get(&mut self, url: &Url) -> Result<&JmapSession, JmapClientError> {
                 let auth = self.http_auth().clone();
                 let session = self.run(jmap_session_get(IO, &auth, url))?;
@@ -449,7 +475,16 @@ macro_rules! jmap_client_methods {
         /// a blocking call returns a value, and requiring `Send` there would
         /// exclude a client built on a thread-affine handle.
         ///
+        /// What [`JmapClient`] says of the profile, of the read deadline and
+        /// of redirects holds here: a host stamps the profile
+        /// ([`HttpYield::set_profile`]), bounds each read, and hands a 3xx
+        /// response back unchanged, never following it, answering
+        /// [`HttpRedirectDecide`] to decide a redirect of the session
+        /// discovery.
+        ///
         /// [`run`]: Self::run
+        /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
         pub trait JmapClientAsync: Send {
             /// Runs a coroutine over [`Http`] to completion, answering its
             /// requests against the transport.
@@ -579,7 +614,7 @@ jmap_client_methods! {
     /// Sends a raw JMAP request to the session's API URL and returns the
     /// raw [`JmapResponse`]. Useful for passthrough CLIs and ad-hoc
     /// requests with custom `using` capabilities.
-    fn send_raw(request: JmapRequest) -> JmapResponse {
+    fn raw(request: JmapRequest) -> JmapResponse {
         jmap_send(IO, auth, &session.api_url, &request)
     }
 
@@ -847,15 +882,19 @@ jmap_client_methods! {
     }
 }
 
+#[cfg(feature = "std")]
 /// Optional settings for [`JmapClientStd`].
+///
+/// Named after [`JmapClientStd::connect`], which reads the session as it
+/// builds the client.
 ///
 /// The default uses the TLS backend default, resolves the proxy from the
 /// environment and waits [`HTTP_READ_TIMEOUT`] for a read.
 #[derive(Clone, Debug)]
 pub struct JmapClientStdConnectOptions {
-    /// How `https` connections are secured. ALPN comes from
-    /// `tls.rustls.alpn` (see [`JmapClientStd::default_alpn`]); an empty
-    /// vec skips ALPN.
+    /// How `https` connections are secured. A non-empty `tls.rustls.alpn`
+    /// replaces the ALPN protocols offered; empty, the default, offers
+    /// [`JmapClientStd::default_alpn`] (`http/1.1`).
     pub tls: Tls,
     /// How the connections reach the server: [`Proxy::System`] resolves it
     /// from the environment, [`Proxy::None`] connects directly.
@@ -868,6 +907,7 @@ pub struct JmapClientStdConnectOptions {
     pub read_timeout: Option<Duration>,
 }
 
+#[cfg(feature = "std")]
 impl Default for JmapClientStdConnectOptions {
     fn default() -> Self {
         Self {
@@ -878,6 +918,7 @@ impl Default for JmapClientStdConnectOptions {
     }
 }
 
+#[cfg(feature = "std")]
 /// Std-blocking JMAP client: io-http's [`HttpClientStd`], keeping one
 /// connection per origin, plus the credential and the session.
 ///
@@ -901,6 +942,7 @@ pub struct JmapClientStd {
     sources: Vec<JmapEventSourceLease>,
 }
 
+#[cfg(feature = "std")]
 impl JmapClient for JmapClientStd {
     fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, JmapClientError>
     where
@@ -953,6 +995,7 @@ impl JmapClient for JmapClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl JmapClientStd {
     /// Builds a client sending `http_auth` with every request, its
     /// connections opened with the TLS and the proxy of `opts` as the
@@ -967,8 +1010,11 @@ impl JmapClientStd {
 
         let alpn = tls.rustls.alpn.clone();
         let mut http = HttpClientStd::new(NetHost::new(tls, proxy));
-        http.layer().alpn = alpn;
         http.read_timeout = read_timeout;
+
+        if !alpn.is_empty() {
+            http.layer().alpn = alpn;
+        }
 
         Self {
             http,
@@ -1043,6 +1089,7 @@ impl JmapClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl fmt::Debug for JmapClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JmapClientStd")
@@ -1359,5 +1406,24 @@ mod tests {
         let transport = HttpClientError::Send(HttpSendError::UrlMissingHost);
         let err = JmapClientError::Transport(Box::new(transport));
         assert!(err.http_send_error().is_none(), "{err:?}");
+    }
+
+    /// The std client offers `http/1.1` through ALPN unless the options
+    /// name protocols of their own, which replace it.
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_client_offers_http11_unless_the_options_name_protocols() {
+        use alloc::string::ToString;
+
+        use crate::client::{JmapClientStd, JmapClientStdConnectOptions};
+
+        let auth = SecretString::from("Bearer t");
+        let mut client = JmapClientStd::new(auth.clone(), Default::default());
+        assert_eq!(client.http().layer().alpn, ["http/1.1"]);
+
+        let mut opts = JmapClientStdConnectOptions::default();
+        opts.tls.rustls.alpn = vec!["h2".to_string()];
+        let mut client = JmapClientStd::new(auth, opts);
+        assert_eq!(client.http().layer().alpn, ["h2"]);
     }
 }

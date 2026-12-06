@@ -77,12 +77,12 @@ An update struct SHALL type a property its RFC makes nullable as `Option<Option<
 ### Requirement: Secrets stay out of Debug and logs
 `JmapPushSubscriptionKeys` SHALL hold its `auth` secret as a `SecretString`, written on the wire and redacted by `Debug`, and the `Debug` of `JmapPushSubscriptionCreate` SHALL show `[REDACTED]` for its `url`, a push URL being a capability the server itself never returns (RFC 8620 §7.2.1).
 
-The library SHALL log a request URL as its scheme, host, port and path only, never its userinfo, query or fragment: a session, download or event source URL may carry an access token in its query, a configured one a password. An error carrying a URL (`UnexpectedRedirect`, `InvalidUrl`) SHALL show it the same way in its message and in its `Debug`, its field keeping the full URL, and the `Debug` of `JmapSession` SHALL show its four URLs (`apiUrl`, `downloadUrl`, `uploadUrl`, `eventSourceUrl`) the same way.
+The library SHALL print a URL through io-http's `HttpUrlLog`: its userinfo marked `[REDACTED]@`, its query values redacted behind their keys, no fragment, since a session, download or event source URL may carry an access token in its query, a configured one a password. An error carrying a URL (`UnexpectedRedirect`, `InvalidUrl`) SHALL show it the same way in its message and in its `Debug`, its field keeping the full URL, and the `Debug` of `JmapSession` SHALL show its four URLs (`apiUrl`, `downloadUrl`, `uploadUrl`, `eventSourceUrl`) the same way.
 
 #### Scenario: A URL carrying a token
 - GIVEN the URL `https://user:hunter2@api.example.com/jmap/x?token=s3cr3t`
 - WHEN `jmap_session_get`, `jmap_blob_download`, `jmap_blob_upload`, `jmap_send` and `jmap_event_source_open` ask their first request with trace logging on
-- THEN each logs `https://api.example.com/jmap/x`, and no record of the library holds `hunter2` or `s3cr3t`
+- THEN each logs `https://[REDACTED]@api.example.com/jmap/x?token=[REDACTED]`, and no record of the library holds `hunter2` or `s3cr3t`
 
 #### Scenario: A redirect to a URL carrying a password
 - GIVEN a session URL `https://alice:hunter2@api.example.com/` whose server redirects six times to `/jmap/session?token=s3cr3t`

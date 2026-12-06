@@ -62,6 +62,7 @@ use core::{
 use alloc::{format, string::String, sync::Arc};
 
 use io_free::{io::Io, vocab::Yields};
+use io_http::rfc3986::redact::HttpUrlLog;
 use io_http::{
     coroutine::{
         HttpSendError, HttpSendParams, HttpStream, HttpStreamClose, HttpStreamIo, HttpStreamOpen,
@@ -77,7 +78,6 @@ use thiserror::Error;
 use url::Url;
 
 use crate::rfc8620::{
-    JmapUrlLog,
     event_source::{JmapCloseAfter, JmapStateChange, JmapStateChangeParseError},
     session::JmapSession,
 };
@@ -92,7 +92,7 @@ pub enum JmapEventSourceError {
     #[error("JMAP event-source failed: HTTP {0}")]
     HttpStatus(u16),
     /// The subscription URL built from the session could not be parsed.
-    #[error("JMAP event-source failed: invalid URL {}", JmapUrlLog(.0.as_str()))]
+    #[error("JMAP event-source failed: invalid URL {}", HttpUrlLog(.0.as_str()))]
     InvalidUrl(String),
     /// The last event id holds a CR, LF or NUL (RFC 9110 §5.5).
     #[error("JMAP event-source failed: invalid last event id")]
@@ -115,7 +115,7 @@ impl fmt::Debug for JmapEventSourceError {
             Self::HttpStatus(status) => f.debug_tuple("HttpStatus").field(status).finish(),
             Self::InvalidUrl(url) => f
                 .debug_tuple("InvalidUrl")
-                .field(&JmapUrlLog(url.as_str()))
+                .field(&HttpUrlLog(url.as_str()))
                 .finish(),
             Self::InvalidLastEventId => f.write_str("InvalidLastEventId"),
             Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
@@ -314,7 +314,7 @@ where
     }
 
     debug!("subscribe to the JMAP event source");
-    trace!("subscription url: {}", JmapUrlLog(request.url.as_str()));
+    trace!("subscription url: {}", HttpUrlLog(request.url.as_str()));
 
     let params = HttpSendParams {
         max_body_len: usize::MAX,

@@ -24,7 +24,7 @@
 //! let mut batch = JmapBatch::new();
 //! batch.add("Email/get", json!({ "accountId": "a1", "ids": null }));
 //! let request = batch.into_request(vec!["urn:ietf:params:jmap:core".into()]);
-//! let response = client.send_raw(request).unwrap();
+//! let response = client.raw(request).unwrap();
 //!
 //! println!("{:?}", response.method_responses);
 //! ```
@@ -34,6 +34,7 @@ use core::fmt;
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
+use io_http::rfc3986::redact::HttpUrlLog;
 use io_http::{
     coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
     rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
@@ -46,7 +47,6 @@ use thiserror::Error;
 use url::Url;
 
 use crate::rfc8620::{
-    JmapUrlLog,
     error::{JmapMethodError, JmapRequestError},
     request::{JmapBatch, JmapRequest, JmapResponse},
 };
@@ -66,7 +66,7 @@ pub enum JmapSendError {
         error: JmapRequestError,
     },
     /// The server answered with a redirect, to this URL.
-    #[error("JMAP send failed: unexpected redirect to {}", JmapUrlLog(.0.as_str()))]
+    #[error("JMAP send failed: unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed.
     #[error("JMAP send failed: {0}")]
@@ -90,7 +90,7 @@ impl fmt::Debug for JmapSendError {
                 .finish(),
             Self::UnexpectedRedirect(url) => f
                 .debug_tuple("UnexpectedRedirect")
-                .field(&JmapUrlLog(url.as_str()))
+                .field(&HttpUrlLog(url.as_str()))
                 .finish(),
             Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
             Self::SerializeRequest(err) => f.debug_tuple("SerializeRequest").field(err).finish(),
@@ -118,7 +118,7 @@ pub async fn jmap_send<V: Yields<HttpSend>>(
     http_request.method = "POST".into();
 
     debug!("send JMAP request");
-    trace!("api url: {}", JmapUrlLog(api_url.as_str()));
+    trace!("api url: {}", HttpUrlLog(api_url.as_str()));
 
     let response = http_send(io, HttpSendParams::new(http_request)).await?;
 

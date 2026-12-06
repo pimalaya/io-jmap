@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "std"]
-client = ["dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:secrecy"]
+client = ["dep:io-free", "io-http/client", "dep:log", "dep:secrecy"]
 std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net"]
 schemars = ["dep:schemars"]
 ical = ["dep:ical-rs"]
@@ -34,6 +34,51 @@ name = "push_subscription"
 path = "examples/push_subscription.rs"
 required-features = ["std"]
 
+[[test]]
+name = "alloc"
+path = "tests/alloc.rs"
+required-features = ["client"]
+
+[[test]]
+name = "calendars"
+path = "tests/calendars.rs"
+required-features = ["client"]
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["std"]
+
+[[test]]
+name = "common"
+path = "tests/common.rs"
+required-features = ["std"]
+
+[[test]]
+name = "fastmail"
+path = "tests/fastmail.rs"
+required-features = ["std"]
+
+[[test]]
+name = "logs"
+path = "tests/logs.rs"
+required-features = ["client"]
+
+[[test]]
+name = "rfc8620"
+path = "tests/rfc8620.rs"
+required-features = ["client"]
+
+[[test]]
+name = "rfc8621"
+path = "tests/rfc8621.rs"
+required-features = ["client"]
+
+[[test]]
+name = "stalwart"
+path = "tests/stalwart.rs"
+required-features = ["std"]
+
 [dev-dependencies]
 env_logger = "0.11"
 ical-rs = { version = "0.7", default-features = false, features = ["jscalendar", "parser"] }
@@ -45,7 +90,7 @@ url = { version = "2.5", default-features = false }
 [dependencies]
 ical-rs = { version = "0.7", default-features = false, features = ["jscalendar", "parser"], optional = true }
 io-free = { version = "0.1", default-features = false, optional = true }
-io-http = { version = "0.9", default-features = false, optional = true }
+io-http = { version = "0.9", default-features = false }
 log = { version = "0.4", default-features = false, optional = true }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 schemars = { version = "1", optional = true, default-features = false, features = ["derive"] }

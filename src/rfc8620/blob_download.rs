@@ -40,7 +40,7 @@ use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use url::Url;
 
-use crate::rfc8620::JmapUrlLog;
+use io_http::rfc3986::redact::HttpUrlLog;
 
 /// Failure causes during the JMAP blob-download flow.
 #[derive(Error)]
@@ -49,7 +49,7 @@ pub enum JmapBlobDownloadError {
     #[error("JMAP blob-download failed: HTTP {0}")]
     HttpStatus(u16),
     /// The server answered with a redirect, to this URL.
-    #[error("JMAP blob-download failed: unexpected redirect to {}", JmapUrlLog(.0.as_str()))]
+    #[error("JMAP blob-download failed: unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed, or the blob exceeded its bound
     /// (`BodyTooLarge`).
@@ -63,7 +63,7 @@ impl fmt::Debug for JmapBlobDownloadError {
             Self::HttpStatus(status) => f.debug_tuple("HttpStatus").field(status).finish(),
             Self::UnexpectedRedirect(url) => f
                 .debug_tuple("UnexpectedRedirect")
-                .field(&JmapUrlLog(url.as_str()))
+                .field(&HttpUrlLog(url.as_str()))
                 .finish(),
             Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
         }
@@ -85,7 +85,7 @@ pub async fn jmap_blob_download<V: Yields<HttpSend>>(
         HttpRequest::get(download_url.clone()).header("Authorization", http_auth.expose_secret());
 
     debug!("download blob");
-    trace!("download url: {}", JmapUrlLog(download_url.as_str()));
+    trace!("download url: {}", HttpUrlLog(download_url.as_str()));
 
     let params = HttpSendParams {
         max_body_len: max_len,

@@ -46,7 +46,7 @@ Every request-response coroutine SHALL ask its exchange with io-http's default b
 - THEN `jmap_event_source_next` reads on
 
 ### Requirement: Session discovery follows a redirect that stays put
-`jmap_session_get` SHALL follow a redirect (301, 302, 303, 307, 308, `HttpRedirect::from_response`) keeping the scheme, host and port, with the same credential, five times at most, whatever the connection: the host reopens it if the server closed it. It SHALL fail with `UnexpectedRedirect(url)` for a redirect to another origin or a sixth one. `jmap_send`, `jmap_blob_upload` and `jmap_blob_download` SHALL follow none, failing with `UnexpectedRedirect(url)` (a 3xx carrying no usable location reads as its status, `HttpStatus`).
+`jmap_session_get` SHALL answer a redirect (301, 302, 303, 307, 308, `HttpRedirect::from_response`) by asking `HttpRedirectDecide` through io-http's `http_redirect_follow`, proposing `FollowWithAuth` when it keeps the scheme, host and port and `Stop` otherwise, and SHALL follow it as the host decides, the credential going along only on `FollowWithAuth`, five times at most whatever the host answers and whatever the connection: the host reopens it if the server closed it. A redirect not followed, or a sixth one, SHALL fail with `UnexpectedRedirect(url)`. Through io-http's layer, which replies the proposal, a same-origin redirect is followed and any other fails. `jmap_send`, `jmap_blob_upload` and `jmap_blob_download` SHALL follow none, failing with `UnexpectedRedirect(url)` (a 3xx carrying no usable location reads as its status, `HttpStatus`).
 
 #### Scenario: A well-known URL answering with a redirect
 - GIVEN a server answering `GET /.well-known/jmap` with a 301 to `/jmap/session`
@@ -161,3 +161,8 @@ Every coroutine chaining a `Foo/query` into a back-referenced `Foo/get` (`jmap_m
 - GIVEN a source `JmapClientStd::event_source_open` gave, dropped without `event_source_close`
 - WHEN the client runs its next request
 - THEN it closes the stream first, and with it the connection
+
+#### Scenario: A host following another origin
+- GIVEN a server answering `GET /.well-known/jmap` with a 302 to `https://www.example.com/.well-known/jmap`, and a host answering `HttpRedirectDecide` with `FollowWithoutAuth`
+- WHEN `jmap_session_get` runs
+- THEN it sends the second request without `Authorization`, and with it on `FollowWithAuth`

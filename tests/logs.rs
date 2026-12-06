@@ -87,7 +87,9 @@ fn logged_urls_carry_no_userinfo_nor_query() {
     let records = RECORDS.lock().unwrap();
     let urls: Vec<_> = records
         .iter()
-        .filter(|record| record.contains("https://api.example.com/jmap/x"))
+        .filter(|record| {
+            record.contains("https://[REDACTED]@api.example.com/jmap/x?token=[REDACTED]")
+        })
         .collect();
 
     assert_eq!(urls.len(), 5, "{records:?}");
