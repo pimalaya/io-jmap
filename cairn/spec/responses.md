@@ -46,7 +46,7 @@ Every request-response coroutine SHALL ask its exchange with io-http's default b
 - THEN `jmap_event_source_next` reads on
 
 ### Requirement: Session discovery follows a redirect that stays put
-`jmap_session_get` SHALL answer a redirect (301, 302, 303, 307, 308, `HttpRedirect::from_response`) by asking `HttpRedirectDecide` through io-http's `http_redirect_follow`, proposing `FollowWithAuth` when it keeps the scheme, host and port and `Stop` otherwise, and SHALL follow it as the host decides, the credential going along only on `FollowWithAuth`, five times at most whatever the host answers and whatever the connection: the host reopens it if the server closed it. A redirect not followed, or a sixth one, SHALL fail with `UnexpectedRedirect(url)`. Through io-http's layer, which replies the proposal, a same-origin redirect is followed and any other fails. `jmap_send` and `jmap_blob_upload` SHALL follow none, failing with `UnexpectedRedirect(url)` (a 3xx carrying no usable location reads as its status, `HttpStatus`).
+`jmap_session_get` SHALL answer a redirect (301, 302, 303, 307, 308, `HttpRedirect::from_response`) by asking `HttpRedirectDecide` through io-http's `http_redirect_follow`, proposing `FollowWithAuth` when it keeps the scheme, host and port and `Stop` otherwise, and SHALL follow it as the host decides, the credential going along only on `FollowWithAuth`, five times at most whatever the host answers and whatever the connection: the host reopens it if the server closed it, each hop asking what the bodies read before it left of io-http's default body bound. A redirect from https to another scheme SHALL fail with `UnexpectedRedirect(url)` without asking the host. A redirect not followed, or a sixth one, SHALL fail with `UnexpectedRedirect(url)`. Through io-http's layer, which replies the proposal, a same-origin redirect is followed and any other fails. `jmap_send` and `jmap_blob_upload` SHALL follow none, failing with `UnexpectedRedirect(url)` (a 3xx carrying no usable location reads as its status, `HttpStatus`).
 
 #### Scenario: A well-known URL answering with a redirect
 - GIVEN a server answering `GET /.well-known/jmap` with a 301 to `/jmap/session`
@@ -58,8 +58,13 @@ Every request-response coroutine SHALL ask its exchange with io-http's default b
 - WHEN `JmapClient::session_get` runs
 - THEN it follows it on a new connection
 
+#### Scenario: A discovery redirected to plain http
+- GIVEN a well-known URL over https answering with a 302 to an `http` URL
+- WHEN `jmap_session_get` reads it, whatever the host would decide
+- THEN it fails with `UnexpectedRedirect`, the host is not asked, and no session read over http escapes the insecure URL check
+
 ### Requirement: A blob download follows a redirect as its host decides
-`jmap_blob_download` SHALL answer a redirect (301, 302, 303, 307, 308, `HttpRedirect::from_response`) by asking `HttpRedirectDecide` through io-http's `http_redirect_follow`, proposing `FollowWithAuth` when it keeps the scheme, host and port and `Stop` otherwise, and SHALL follow it as the host decides, the credential going along only on `FollowWithAuth`, five times at most (`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`) whatever the host answers, every request asking the blob's `max_len`. A redirect from https to another scheme SHALL fail with `UnexpectedRedirect(url)` without asking the host. A redirect not followed, or a sixth one, SHALL fail with `UnexpectedRedirect(url)`. Through io-http's layer, which replies the proposal, a same-origin redirect is followed and any other fails.
+`jmap_blob_download` SHALL answer a redirect (301, 302, 303, 307, 308, `HttpRedirect::from_response`) by asking `HttpRedirectDecide` through io-http's `http_redirect_follow`, proposing `FollowWithAuth` when it keeps the scheme, host and port and `Stop` otherwise, and SHALL follow it as the host decides, the credential going along only on `FollowWithAuth`, five times at most (`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`) whatever the host answers, each hop asking what the bodies read before it left of the blob's `max_len`, so a chain of redirects reads `max_len` bytes at most. A redirect from https to another scheme SHALL fail with `UnexpectedRedirect(url)` without asking the host. A redirect not followed, or a sixth one, SHALL fail with `UnexpectedRedirect(url)`. Through io-http's layer, which replies the proposal, a same-origin redirect is followed and any other fails.
 
 #### Scenario: A blob served from another host
 - GIVEN a download URL answering with a 302 to `https://cdn.example.com/blob`
@@ -71,8 +76,13 @@ Every request-response coroutine SHALL ask its exchange with io-http's default b
 - WHEN `jmap_blob_download` reads it
 - THEN it fails with `UnexpectedRedirect` and the host is not asked
 
+#### Scenario: Redirect bodies filling the bound
+- GIVEN a download with `max_len` 8 answering with a 302 whose body is 6 bytes, then a 200 of 4 bytes
+- WHEN `jmap_blob_download` follows the redirect
+- THEN the second request asks a bound of 2, and the download fails with `BodyTooLarge(2)` instead of reading 8 bytes again
+
 ### Requirement: Blob downloads take their own limit
-`jmap_blob_download` SHALL ask its exchange with its `max_len` as `HttpSendParams::max_body_len`, failing with `Send(Send(BodyTooLarge(max_len)))` once the blob exceeds it. `JmapClient::blob_download` SHALL pass `max_blob_len()`, `HTTP_DEFAULT_MAX_BODY_LEN` (256 MiB) unless the client sets its own.
+`jmap_blob_download` SHALL ask its exchange with its `max_len` as `HttpSendParams::max_body_len`, failing with `Send(Send(BodyTooLarge(n)))` once the bodies it read exceed it, `n` the bound left to the hop that crossed it (`max_len` with no redirect). `JmapClient::blob_download` SHALL pass `max_blob_len()`, `HTTP_DEFAULT_MAX_BODY_LEN` (256 MiB) unless the client sets its own.
 
 #### Scenario: A blob over the limit
 - GIVEN a `jmap_blob_download` whose `max_len` is 4, over io-http's layer

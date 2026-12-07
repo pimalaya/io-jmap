@@ -10,7 +10,8 @@
 //! [`JmapSessionGetError::UnexpectedRedirect`], the credential never sent
 //! to another origin. A host answering the request itself decides, a
 //! cross-origin follow carrying the credential only on
-//! [`HttpRedirectDecision::FollowWithAuth`]. Whatever it decides, the
+//! [`HttpRedirectDecision::FollowWithAuth`]. A redirect from https to
+//! another scheme is never followed, and whatever the host decides, the
 //! coroutine follows [`JMAP_SESSION_MAX_REDIRECTS`] redirects at most.
 //!
 //! # Example
@@ -56,8 +57,9 @@ pub enum JmapSessionGetError {
     /// The server answered with a non-2xx status.
     HttpStatus(u16),
     /// The server redirected and the host decided to stop (by default on
-    /// another origin), or past [`JMAP_SESSION_MAX_REDIRECTS`]: this URL is
-    /// the redirect not followed.
+    /// another origin), the redirect left https, or it came past
+    /// [`JMAP_SESSION_MAX_REDIRECTS`]: this URL is the redirect not
+    /// followed.
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed.
     Send(HttpSendError),
@@ -132,7 +134,11 @@ impl fmt::Debug for JmapSessionGetError {
 /// A redirect asks [`HttpRedirectDecide`], proposing
 /// [`HttpRedirectDecision::FollowWithAuth`] on the same origin and
 /// [`HttpRedirectDecision::Stop`] on another, and is followed as the host
-/// decides, [`JMAP_SESSION_MAX_REDIRECTS`] times at most.
+/// decides, [`JMAP_SESSION_MAX_REDIRECTS`] times at most. A redirect from
+/// https to another scheme fails without asking: the credential would go
+/// in clear, and the session's own URLs would escape the check below.
+/// io-http's default body bound covers every body read on the way, the
+/// redirects' included, each hop asking what the bodies before it left.
 ///
 /// A session fetched over https whose API, download, upload or event
 /// source URL is not https fails with [`JmapSessionGetError::InsecureUrl`]:
@@ -168,11 +174,15 @@ where
         let response = http_send(io, send.clone()).await?;
 
         if let Some(redirect) = HttpRedirect::from_response(&send.request.url, &response) {
-            if redirects < JMAP_SESSION_MAX_REDIRECTS {
+            let downgrade =
+                send.request.url.scheme() == "https" && redirect.url.scheme() != "https";
+
+            if redirects < JMAP_SESSION_MAX_REDIRECTS && !downgrade {
                 let next = http_redirect_follow(io, &send, &response, jmap_session_redirect).await;
 
-                if let Some(next) = next {
+                if let Some(mut next) = next {
                     redirects += 1;
+                    next.max_body_len = send.max_body_len.saturating_sub(response.body.len());
                     send = next;
                     continue;
                 }
@@ -241,7 +251,10 @@ mod tests {
         vec::Vec,
     };
 
-    use io_http::coroutine::{Http, HttpOutput};
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
+    };
 
     use crate::{rfc8620::session_get::*, script::*};
 
@@ -442,6 +455,42 @@ mod tests {
 
         let auth = Some(String::from("Bearer test"));
         assert_eq!(auths(&run), [auth.clone(), auth]);
+    }
+
+    /// A redirect from https to plain http is never followed, whatever the
+    /// host would decide: the host is not asked, and no session read over
+    /// http can slip past the insecure URL check.
+    #[test]
+    fn a_redirect_leaving_https_is_refused_unasked() {
+        let location = "http://api.example.com/jmap/session";
+        let run = session_get(&make_url(), vec![redirect(location)]);
+
+        assert!(matches!(
+            &run.output,
+            Err(JmapSessionGetError::UnexpectedRedirect(url)) if url.scheme() == "http"
+        ));
+        assert_eq!(run.requests().len(), 1);
+        assert!(run.decides().is_empty());
+    }
+
+    /// A redirect's body counts against the bound: the next hop asks what
+    /// it left.
+    #[test]
+    fn a_redirect_body_counts_against_the_bound() {
+        let moved = HttpOutput::Send(Ok(response(
+            302,
+            &[("Location", "/jmap/session")],
+            b"moved",
+        )));
+        let run = session_get(&make_url(), vec![moved, ok(session_json())]);
+        let sends = run.asked.iter().filter_map(|ask| match ask {
+            HttpYield::Send(params) => Some(params.max_body_len),
+            _ => None,
+        });
+
+        assert_eq!(run.output.as_ref().unwrap().username, "alice");
+        let max = HTTP_DEFAULT_MAX_BODY_LEN;
+        assert_eq!(sends.collect::<Vec<_>>(), [max, max - 5]);
     }
 
     #[test]

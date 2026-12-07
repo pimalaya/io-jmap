@@ -113,7 +113,11 @@ impl fmt::Debug for JmapBlobDownloadError {
 
 /// Downloads the blob at `download_url`, the fully resolved download URL
 /// (no template placeholders), failing once it exceeds `max_len` bytes
-/// ([`HTTP_DEFAULT_MAX_BODY_LEN`] for io-http's default) on any request.
+/// ([`HTTP_DEFAULT_MAX_BODY_LEN`] for io-http's default).
+///
+/// `max_len` bounds every body read on the way, the redirects' included:
+/// each hop asks what the bodies before it left, so a chain of redirects
+/// reads `max_len` bytes at most, never one `max_len` per hop.
 ///
 /// A redirect asks [`HttpRedirectDecide`], proposing
 /// [`HttpRedirectDecision::FollowWithAuth`] on the same origin and
@@ -155,8 +159,9 @@ where
             if redirects < JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS && !downgrade {
                 let next = http_redirect_follow(io, &send, &response, jmap_blob_redirect).await;
 
-                if let Some(next) = next {
+                if let Some(mut next) = next {
                     redirects += 1;
+                    next.max_body_len = send.max_body_len.saturating_sub(response.body.len());
                     send = next;
                     continue;
                 }
@@ -317,6 +322,52 @@ mod tests {
         });
 
         assert_eq!(sends.collect::<Vec<_>>(), [4, 4]);
+    }
+
+    /// A redirect's body counts against the bound: the next hop asks what
+    /// it left.
+    #[test]
+    fn a_redirect_body_counts_against_the_bound() {
+        let auth = SecretString::from("Bearer test");
+        let url = make_url();
+        let download = jmap_blob_download(IO, &auth, &url, 10);
+        let moved = HttpOutput::Send(Ok(response(
+            302,
+            &[("Location", "/jmap/blob/b1")],
+            b"moved",
+        )));
+        let run = script(download, vec![moved, ok(b"blob")]);
+        let sends = run.asked.iter().filter_map(|ask| match ask {
+            HttpYield::Send(params) => Some(params.max_body_len),
+            _ => None,
+        });
+
+        assert_eq!(run.output.as_deref().unwrap(), b"blob");
+        assert_eq!(sends.collect::<Vec<_>>(), [10, 5]);
+    }
+
+    /// Through io-http's layer, redirects whose bodies fill the bound leave
+    /// nothing for the next hop: the chain reads `max_len` bytes at most,
+    /// not one `max_len` per hop.
+    #[test]
+    fn a_chain_of_redirects_reads_the_bound_at_most() {
+        let auth = SecretString::from("Bearer test");
+        let url = make_url();
+        let download = jmap_blob_download(IO, &auth, &url, 8);
+        let moved: &[u8] =
+            b"HTTP/1.1 302 Found\r\nLocation: /jmap/blob/b1\r\nContent-Length: 6\r\n\r\nmoved!";
+        let blob: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nblob";
+        let (output, _) = layered(download, &[moved, blob]);
+
+        assert!(
+            matches!(
+                output,
+                Err(JmapBlobDownloadError::Send(HttpSendError::Send(
+                    Http11SendError::BodyTooLarge(2)
+                )))
+            ),
+            "{output:?}"
+        );
     }
 
     /// A redirect from https to plain http is never followed, whatever the
