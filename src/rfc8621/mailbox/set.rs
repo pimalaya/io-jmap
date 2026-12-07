@@ -1,3 +1,5 @@
+//! # Mailbox/set
+//!
 //! JMAP `Mailbox/set` coroutine (RFC 8621 §2.6): [`jmap_mailbox_set`] sends
 //! [`JmapMailboxSetArgs`] (create/update/destroy) through the generic
 //! [`jmap_set_send`] and decodes per-object [`JmapMailboxSetItemError`]
@@ -7,7 +9,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::mailbox::set::JmapMailboxSetArgs,
 //! };
 //! use secrecy::SecretString;
@@ -44,52 +46,6 @@ use crate::{
         mailbox::{JmapMailbox, JmapMailboxRole},
     },
 };
-
-/// Client-settable subset of [`JmapMailbox`] for `Mailbox/set` create requests
-/// (RFC 8621 §2.1). Server-assigned fields are excluded.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapMailboxCreate {
-    /// The user-visible mailbox name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The parent mailbox id; `None` for a top-level mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<String>,
-    /// The special-use role of the mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<JmapMailboxRole>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-}
-
-/// Patch object for `Mailbox/set` update requests (RFC 8620 §5.3).
-///
-/// A `None` field is left unchanged; on a nullable property `Some(None)`
-/// clears it (`null`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapMailboxUpdate {
-    /// The user-visible mailbox name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The parent mailbox id; `Some(None)` moves it to the top level.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<Option<String>>,
-    /// The special-use role of the mailbox; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<Option<JmapMailboxRole>>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-}
 
 /// Per-object error returned in `Mailbox/set` responses (RFC 8621 §2.6).
 ///
@@ -240,6 +196,52 @@ impl From<JmapSetError> for JmapMailboxSetError {
     fn from(err: JmapSetError) -> Self {
         Self::Set(err)
     }
+}
+
+/// Client-settable subset of [`JmapMailbox`] for `Mailbox/set` create requests
+/// (RFC 8621 §2.1). Server-assigned fields are excluded.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapMailboxCreate {
+    /// The user-visible mailbox name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The parent mailbox id; `None` for a top-level mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// The special-use role of the mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<JmapMailboxRole>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+}
+
+/// Patch object for `Mailbox/set` update requests (RFC 8620 §5.3).
+///
+/// A `None` field is left unchanged; on a nullable property `Some(None)`
+/// clears it (`null`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapMailboxUpdate {
+    /// The user-visible mailbox name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The parent mailbox id; `Some(None)` moves it to the top level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Option<String>>,
+    /// The special-use role of the mailbox; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<Option<JmapMailboxRole>>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
 }
 
 /// Arguments for a `Mailbox/set` request.

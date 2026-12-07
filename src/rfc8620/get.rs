@@ -1,3 +1,5 @@
+//! # Foo/get
+//!
 //! Generic JMAP `Foo/get` coroutine (RFC 8620 §5.1): [`jmap_get`] sends one
 //! method call and decodes its response as typed objects.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{IO, JmapClient, JmapClientStd},
+//!     client::{IO, JmapClient, std::JmapClientStd},
 //!     rfc8620::get::{JmapGetOptions, jmap_get},
 //! };
 //! use secrecy::SecretString;
@@ -242,83 +244,4 @@ pub(crate) fn split_unparsed<T>(items: Vec<JmapGetItem<T>>) -> (Vec<T>, Vec<Jmap
     }
 
     (parsed, unparsed)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_http::coroutine::{Http, HttpOutput};
-
-    use crate::{rfc8620::get::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    #[derive(Debug, Deserialize, PartialEq)]
-    struct Probe {
-        id: String,
-    }
-
-    fn run(reply: HttpOutput<'static>) -> Result<JmapGetOutput<Probe>, JmapGetError> {
-        let auth = SecretString::from("Bearer test");
-        let url = "https://api.example.com/jmap/".parse().unwrap();
-        let get = jmap_get(
-            IO,
-            "a1".to_string(),
-            &auth,
-            &url,
-            "Mailbox/get",
-            vec!["urn:ietf:params:jmap:mail".to_string()],
-            JmapGetOptions::default(),
-        );
-
-        script(get, vec![reply]).output
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let body = br#"{
-            "methodResponses": [["Mailbox/get", {"list":[{"id":"m1"}],"notFound":[],"state":"s1"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let out = run(ok(body)).unwrap();
-        assert_eq!(out.list, vec![Probe { id: "m1".into() }]);
-        assert_eq!(out.state, "s1");
-    }
-
-    #[test]
-    fn method_error_returns_method_error() {
-        let body = br#"{
-            "methodResponses": [["error", {"type":"accountNotFound"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let err = run(ok(body)).unwrap_err();
-        assert!(matches!(err, JmapGetError::Method(_)));
-    }
-
-    #[test]
-    fn missing_response_returns_missing_response() {
-        let body = br#"{"methodResponses": [], "sessionState": "s1"}"#;
-        let err = run(ok(body)).unwrap_err();
-        assert!(matches!(err, JmapGetError::MissingResponse));
-    }
-
-    #[test]
-    fn parse_error_returns_parse_response() {
-        let body = br#"{
-            "methodResponses": [["Mailbox/get", {"list":"nope"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let err = run(ok(body)).unwrap_err();
-        assert!(matches!(err, JmapGetError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn http_error_surfaces_as_send_error() {
-        let err = run(send(401, b"")).unwrap_err();
-        assert!(matches!(
-            err,
-            JmapGetError::Send(JmapSendError::HttpStatus(401))
-        ));
-    }
 }

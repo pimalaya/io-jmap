@@ -1,3 +1,5 @@
+//! # JMAP for Calendars
+//!
 //! JMAP for Calendars (draft-ietf-jmap-calendars-27).
 //!
 //! The only domain of the JMAP suite still moving through the working

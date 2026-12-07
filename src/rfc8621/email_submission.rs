@@ -1,3 +1,5 @@
+//! # Email submissions
+//!
 //! JMAP for Mail: EmailSubmission (RFC 8621 §7).
 
 use core::fmt;
@@ -19,121 +21,6 @@ pub mod set;
 
 /// JMAP for Mail Submission capability (RFC 8621 §7).
 pub const JMAP_SUBMISSION_CAPABILITY: &str = "urn:ietf:params:jmap:submission";
-
-/// The undo status of an email submission (RFC 8621 §7.1).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum JmapUndoStatus {
-    /// The submission may still be cancelled.
-    Pending,
-    /// The submission can no longer be cancelled.
-    Final,
-    /// The submission was cancelled.
-    Canceled,
-}
-
-impl fmt::Display for JmapUndoStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pending => write!(f, "pending"),
-            Self::Final => write!(f, "final"),
-            Self::Canceled => write!(f, "canceled"),
-        }
-    }
-}
-
-/// A JMAP EmailSubmission object (RFC 8621 §7.1).
-///
-/// Represents a sending of an email from a particular identity.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmailSubmission {
-    /// Server-assigned ID.
-    pub id: Option<String>,
-    /// The identity to send as.
-    pub identity_id: Option<String>,
-    /// The ID of the email to send.
-    pub email_id: Option<String>,
-    /// The thread the email belongs to.
-    pub thread_id: Option<String>,
-    /// SMTP envelope to use for delivery.
-    pub envelope: Option<JmapEnvelope>,
-    /// Date/time the submission was made (RFC 3339).
-    pub send_at: Option<String>,
-    /// Current undo status: `"pending"`, `"final"`, or `"canceled"`.
-    pub undo_status: Option<JmapUndoStatus>,
-    /// Per-recipient delivery status.
-    pub delivery_status: Option<BTreeMap<String, JmapDeliveryStatus>>,
-    /// Blob IDs of DSN messages.
-    pub dsn_blob_ids: Option<Vec<String>>,
-    /// Blob IDs of MDN messages.
-    pub mdn_blob_ids: Option<Vec<String>>,
-}
-
-/// SMTP envelope for an email submission.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEnvelope {
-    /// MAIL FROM address and parameters.
-    pub mail_from: JmapEmailAddressWithParameters,
-    /// RCPT TO addresses and parameters.
-    pub rcpt_to: Vec<JmapEmailAddressWithParameters>,
-}
-
-/// An email address with optional SMTP parameters.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmailAddressWithParameters {
-    /// The email address.
-    pub email: String,
-    /// SMTP parameters (e.g. `NOTIFY`, `ORCPT`).
-    pub parameters: Option<BTreeMap<String, Option<String>>>,
-}
-
-/// Delivery state of a single recipient (RFC 8621 §7.1.1).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum JmapDelivered {
-    /// The message is in a local mail queue.
-    Queued,
-    /// The message was successfully delivered.
-    Yes,
-    /// Delivery failed permanently.
-    No,
-    /// The delivery status is unknown.
-    Unknown,
-}
-
-/// Whether the email has been displayed to the recipient (RFC 8621 §7.1.1).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum JmapDisplayed {
-    /// Display status is unknown.
-    Unknown,
-    /// The message has been displayed.
-    Yes,
-    /// The message has not been displayed.
-    No,
-}
-
-/// Per-recipient delivery status from a submission.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct JmapDeliveryStatus {
-    /// The SMTP reply for this recipient.
-    pub smtp_reply: String,
-    /// Delivery state for this recipient.
-    pub delivered: JmapDelivered,
-    /// Whether the message has been displayed to the recipient.
-    pub displayed: JmapDisplayed,
-}
 
 /// Per-object error returned in `EmailSubmission/set` responses
 /// (RFC 8621 §7.5); shared by the create (`set`) and cancel flows.
@@ -301,110 +188,117 @@ impl fmt::Display for JmapEmailSubmissionSetItemError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
+/// The undo status of an email submission (RFC 8621 §7.1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum JmapUndoStatus {
+    /// The submission may still be cancelled.
+    Pending,
+    /// The submission can no longer be cancelled.
+    Final,
+    /// The submission was cancelled.
+    Canceled,
+}
 
-    use serde_json::{from_value, json};
-
-    use super::JmapEmailSubmissionSetItemError;
-
-    #[test]
-    fn a_refusal_reads_as_its_type_and_description() {
-        let refused: JmapEmailSubmissionSetItemError = from_value(json!({
-            "type": "forbiddenFrom",
-            "description": "Not your address",
-        }))
-        .unwrap();
-
-        assert_eq!(refused.to_string(), "JMAP forbiddenFrom: Not your address");
+impl fmt::Display for JmapUndoStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => write!(f, "pending"),
+            Self::Final => write!(f, "final"),
+            Self::Canceled => write!(f, "canceled"),
+        }
     }
+}
 
-    #[test]
-    fn too_large_keeps_the_size_the_server_sends() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "tooLarge", "maxSize": 1000 })).unwrap();
+/// A JMAP EmailSubmission object (RFC 8621 §7.1).
+///
+/// Represents a sending of an email from a particular identity.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailSubmission {
+    /// Server-assigned ID.
+    pub id: Option<String>,
+    /// The identity to send as.
+    pub identity_id: Option<String>,
+    /// The ID of the email to send.
+    pub email_id: Option<String>,
+    /// The thread the email belongs to.
+    pub thread_id: Option<String>,
+    /// SMTP envelope to use for delivery.
+    pub envelope: Option<JmapEnvelope>,
+    /// Date/time the submission was made (RFC 3339).
+    pub send_at: Option<String>,
+    /// Current undo status: `"pending"`, `"final"`, or `"canceled"`.
+    pub undo_status: Option<JmapUndoStatus>,
+    /// Per-recipient delivery status.
+    pub delivery_status: Option<BTreeMap<String, JmapDeliveryStatus>>,
+    /// Blob IDs of DSN messages.
+    pub dsn_blob_ids: Option<Vec<String>>,
+    /// Blob IDs of MDN messages.
+    pub mdn_blob_ids: Option<Vec<String>>,
+}
 
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::TooLarge {
-                max_size: Some(1000),
-                ..
-            }
-        ));
-        assert_eq!(refused.to_string(), "JMAP tooLarge (at most 1000 octets)");
-    }
+/// SMTP envelope for an email submission.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEnvelope {
+    /// MAIL FROM address and parameters.
+    pub mail_from: JmapEmailAddressWithParameters,
+    /// RCPT TO addresses and parameters.
+    pub rcpt_to: Vec<JmapEmailAddressWithParameters>,
+}
 
-    #[test]
-    fn invalid_recipients_keeps_the_addresses_the_server_lists() {
-        let refused: JmapEmailSubmissionSetItemError = from_value(json!({
-            "type": "invalidRecipients",
-            "invalidRecipients": ["a@x", "b@y"],
-        }))
-        .unwrap();
+/// An email address with optional SMTP parameters.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailAddressWithParameters {
+    /// The email address.
+    pub email: String,
+    /// SMTP parameters (e.g. `NOTIFY`, `ORCPT`).
+    pub parameters: Option<BTreeMap<String, Option<String>>>,
+}
 
-        assert!(matches!(
-            &refused,
-            JmapEmailSubmissionSetItemError::InvalidRecipients {
-                invalid_recipients,
-                ..
-            } if invalid_recipients == &["a@x", "b@y"]
-        ));
-        assert_eq!(refused.to_string(), "JMAP invalidRecipients [a@x, b@y]");
-    }
+/// Delivery state of a single recipient (RFC 8621 §7.1.1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum JmapDelivered {
+    /// The message is in a local mail queue.
+    Queued,
+    /// The message was successfully delivered.
+    Yes,
+    /// Delivery failed permanently.
+    No,
+    /// The delivery status is unknown.
+    Unknown,
+}
 
-    #[test]
-    fn invalid_recipients_without_a_list_reads_empty() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "invalidRecipients", "description": "d" })).unwrap();
+/// Whether the email has been displayed to the recipient (RFC 8621 §7.1.1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum JmapDisplayed {
+    /// Display status is unknown.
+    Unknown,
+    /// The message has been displayed.
+    Yes,
+    /// The message has not been displayed.
+    No,
+}
 
-        assert!(matches!(
-            &refused,
-            JmapEmailSubmissionSetItemError::InvalidRecipients {
-                invalid_recipients,
-                ..
-            } if invalid_recipients.is_empty()
-        ));
-        assert_eq!(refused.to_string(), "JMAP invalidRecipients: d");
-    }
-
-    #[test]
-    fn too_many_recipients_keeps_the_limit_the_server_sends() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "tooManyRecipients", "maxRecipients": 50 })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::TooManyRecipients {
-                max_recipients: Some(50),
-                ..
-            }
-        ));
-        assert_eq!(
-            refused.to_string(),
-            "JMAP tooManyRecipients (at most 50 recipients)"
-        );
-
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "tooManyRecipients" })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::TooManyRecipients {
-                max_recipients: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn the_rfc_spelling_of_cannot_unsend_is_read() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "cannotUnsend" })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::CannotUnsendMessage { .. }
-        ));
-    }
+/// Per-recipient delivery status from a submission.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct JmapDeliveryStatus {
+    /// The SMTP reply for this recipient.
+    pub smtp_reply: String,
+    /// Delivery state for this recipient.
+    pub delivered: JmapDelivered,
+    /// Whether the message has been displayed to the recipient.
+    pub displayed: JmapDisplayed,
 }

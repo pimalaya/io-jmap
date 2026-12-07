@@ -1,3 +1,5 @@
+//! # Push subscriptions
+//!
 //! JMAP PushSubscription (RFC 8620 §7.2): register a URL the JMAP server
 //! POSTs push messages to, verified via a pushed [`JmapPushVerification`]
 //! code.

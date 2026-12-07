@@ -1,3 +1,5 @@
+//! # EmailSubmission/get
+//!
 //! JMAP `EmailSubmission/get` coroutine (RFC 8621 §7.2): the generic
 //! [`jmap_get`] with the Submission capability.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email_submission::get::JmapEmailSubmissionGetOptions,
 //! };
 //! use secrecy::SecretString;

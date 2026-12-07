@@ -1,3 +1,5 @@
+//! # ContactCard/copy
+//!
 //! JMAP `ContactCard/copy` coroutine (RFC 9610 §3.6): copies cards between
 //! accounts per the standard `/copy` method (RFC 8620 §5.4).
 //!
@@ -7,7 +9,7 @@
 //! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc9610::contact_card::copy::JmapContactCardCopyArgs,
 //! };
 //! use secrecy::SecretString;
@@ -48,17 +50,6 @@ use crate::{
     },
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::JmapContactCard},
 };
-
-/// Arguments for copying a single card between accounts via
-/// `ContactCard/copy` (RFC 9610 §3.6).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapContactCardCopyArgs {
-    /// Source ContactCard id.
-    pub id: String,
-    /// `{ address-book-id -> true }` in the destination account.
-    pub address_book_ids: BTreeMap<String, bool>,
-}
 
 /// Per-object error returned in `ContactCard/copy` responses (RFC 8620
 /// §5.4).
@@ -189,6 +180,17 @@ impl From<JmapMethodError> for JmapContactCardCopyError {
     }
 }
 
+/// Arguments for copying a single card between accounts via
+/// `ContactCard/copy` (RFC 9610 §3.6).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapContactCardCopyArgs {
+    /// Source ContactCard id.
+    pub id: String,
+    /// `{ address-book-id -> true }` in the destination account.
+    pub address_book_ids: BTreeMap<String, bool>,
+}
+
 jmap_call_error!(JmapContactCardCopyError);
 
 /// Successful output of [`jmap_contact_card_copy`].
@@ -239,85 +241,4 @@ struct ContactCardCopyArgs {
     from_account_id: String,
     account_id: String,
     create: BTreeMap<String, JmapContactCardCopyArgs>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_http::coroutine::Http;
-
-    use crate::{rfc9610::contact_card::copy::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    #[test]
-    fn refusal_without_new_state_returns_ok() {
-        let session: JmapSession = serde_json::from_value(serde_json::json!({
-            "username": "",
-            "accounts": {},
-            "primaryAccounts": { "urn:ietf:params:jmap:contacts": "a1" },
-            "capabilities": {},
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "",
-            "uploadUrl": "",
-            "eventSourceUrl": "",
-            "state": "",
-        }))
-        .unwrap();
-        let copy = JmapContactCardCopyArgs {
-            id: "k1".to_string(),
-            address_book_ids: BTreeMap::from([("b1".to_string(), true)]),
-        };
-        let cards = BTreeMap::from([("c1".to_string(), copy)]);
-        let auth = SecretString::from("Bearer t");
-        let coroutine = jmap_contact_card_copy(IO, &session, &auth, "a0", cards);
-
-        let body = br#"{
-            "methodResponses": [["ContactCard/copy", {
-                "fromAccountId": "a0", "accountId": "a1",
-                "notCreated": {"c1": {"type": "notFound"}}
-            }, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let out = script(coroutine, vec![ok(body)]).output.unwrap();
-
-        assert_eq!(out.new_state, "");
-        assert!(matches!(
-            out.not_created["c1"],
-            JmapContactCardCopyItemError::NotFound { .. }
-        ));
-    }
-
-    #[test]
-    fn already_exists_keeps_the_id_the_server_names() {
-        let refused: JmapContactCardCopyItemError = serde_json::from_value(serde_json::json!({
-            "type": "alreadyExists",
-            "existingId": "K1",
-            "description": "d",
-        }))
-        .unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapContactCardCopyItemError::AlreadyExists { existing_id, .. } if existing_id == "K1"
-        ));
-        assert_eq!(
-            refused.to_string(),
-            "JMAP alreadyExists (existing id K1): d"
-        );
-    }
-
-    #[test]
-    fn an_unmodelled_error_keeps_its_type_and_description() {
-        let refused: JmapContactCardCopyItemError =
-            serde_json::from_value(serde_json::json!({ "type": "forbidden", "description": "d" }))
-                .unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapContactCardCopyItemError::Other { type_name, .. } if type_name == "forbidden"
-        ));
-        assert_eq!(refused.to_string(), "JMAP forbidden: d");
-    }
 }

@@ -1,3 +1,5 @@
+//! # Foo/query
+//!
 //! Generic JMAP `Foo/query` coroutine (RFC 8620 §5.5): [`jmap_query`] sends
 //! one filter and sort and decodes the id list.
 //!
@@ -249,85 +251,4 @@ pub(crate) fn order_by_ids<T>(
     });
 
     list
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_http::coroutine::{Http, HttpOutput};
-
-    use crate::{rfc8620::query::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    fn run(reply: HttpOutput<'static>) -> Result<JmapQueryOutput, JmapQueryError> {
-        let auth = SecretString::from("Bearer test");
-        let url = "https://api.example.com/jmap/".parse().unwrap();
-        let query = jmap_query::<_, serde_json::Value, serde_json::Value>(
-            IO,
-            "a1".to_string(),
-            &auth,
-            &url,
-            "Email/query",
-            vec!["urn:ietf:params:jmap:mail".to_string()],
-            JmapQueryOptions {
-                limit: Some(10),
-                ..Default::default()
-            },
-        );
-
-        script(query, vec![reply]).output
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let body = br#"{
-            "methodResponses": [["Email/query", {"queryState":"qs","position":0,"ids":["e1","e2"]}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = ok(body);
-        let out = run(reply).unwrap();
-        assert_eq!(out.ids, vec!["e1".to_string(), "e2".to_string()]);
-    }
-
-    #[test]
-    fn method_error_returns_method_error() {
-        let body = br#"{
-            "methodResponses": [["error", {"type":"invalidArguments"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapQueryError::Method(_)));
-    }
-
-    #[test]
-    fn missing_response_returns_missing_response() {
-        let reply = ok(br#"{"methodResponses":[], "sessionState":"s"}"#);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapQueryError::MissingResponse));
-    }
-
-    #[test]
-    fn parse_error_returns_parse_response() {
-        let body = br#"{
-            "methodResponses": [["Email/query", {"queryState":42}, "c0"]],
-            "sessionState": "s"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapQueryError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn total_when_calculate_total_set() {
-        let body = br#"{
-            "methodResponses": [["Email/query", {"queryState":"qs","position":0,"ids":[],"total":42}, "c0"]],
-            "sessionState": "s"
-        }"#;
-        let reply = ok(body);
-        let out = run(reply).unwrap();
-        assert_eq!(out.total, Some(42));
-    }
 }

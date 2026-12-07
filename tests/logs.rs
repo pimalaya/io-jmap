@@ -1,8 +1,10 @@
+//! # Log tests
+//!
 //! Checks what the library logs of the URLs it requests.
 //!
 //! Alone in its test binary, the capturing logger being global.
 
-mod script;
+mod scripted;
 
 use std::sync::Mutex;
 
@@ -24,7 +26,7 @@ use log::{LevelFilter, Log, Metadata, Record};
 use secrecy::SecretString;
 use url::Url;
 
-use crate::script::request;
+use crate::scripted::request;
 
 const IO: Io<Http> = Io::new();
 

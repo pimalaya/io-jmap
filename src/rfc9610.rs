@@ -1,3 +1,5 @@
+//! # RFC 9610
+//!
 //! RFC 9610: JMAP for Contacts.
 
 use serde::Deserialize;

@@ -1,3 +1,5 @@
+//! # Calendar/set
+//!
 //! JMAP `Calendar/set` coroutine: [`jmap_calendar_set`] sends
 //! [`JmapCalendarSetArgs`] (create/update/destroy plus the
 //! `onDestroyRemoveEvents` and `onSuccessSetIsDefault` extra arguments)
@@ -9,7 +11,7 @@
 //! ```rust,no_run
 //! use io_jmap::{
 //!     calendars::calendar::set::JmapCalendarSetArgs,
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //! };
 //! use secrecy::SecretString;
 //! use url::Url;
@@ -45,76 +47,6 @@ use crate::{
         set::*,
     },
 };
-
-/// Client-settable subset of [`JmapCalendar`] for `Calendar/set` create
-/// requests. Server-set fields are excluded.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapCalendarCreate {
-    /// The user-visible calendar name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Colour to display the calendar's events with, as a CSS colour.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the calendar.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Whether the calendar's events are displayed by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_visible: Option<bool>,
-    /// Which of the calendar's events count towards availability.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_in_availability: Option<JmapCalendarAvailability>,
-    /// IANA time zone id floating times are resolved against.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_zone: Option<String>,
-    /// Principal id to rights map (RFC 9670).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<BTreeMap<String, JmapCalendarRights>>,
-}
-
-/// Patch object for `Calendar/set` update requests (RFC 8620 §5.3).
-///
-/// A `None` field is left unchanged; on a nullable property `Some(None)`
-/// clears it (`null`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapCalendarUpdate {
-    /// The user-visible calendar name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<Option<String>>,
-    /// CSS colour; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color: Option<Option<String>>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the calendar.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Whether the calendar's events are displayed by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_visible: Option<bool>,
-    /// Which of the calendar's events count towards availability.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_in_availability: Option<JmapCalendarAvailability>,
-    /// IANA time zone id; `Some(None)` falls back to the account's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_zone: Option<Option<String>>,
-    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<Option<BTreeMap<String, JmapCalendarRights>>>,
-}
 
 /// Per-object error returned in `Calendar/set` responses.
 ///
@@ -236,6 +168,76 @@ impl From<JmapSetError> for JmapCalendarSetError {
     }
 }
 
+/// Client-settable subset of [`JmapCalendar`] for `Calendar/set` create
+/// requests. Server-set fields are excluded.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapCalendarCreate {
+    /// The user-visible calendar name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Colour to display the calendar's events with, as a CSS colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the calendar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Whether the calendar's events are displayed by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_visible: Option<bool>,
+    /// Which of the calendar's events count towards availability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_in_availability: Option<JmapCalendarAvailability>,
+    /// IANA time zone id floating times are resolved against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    /// Principal id to rights map (RFC 9670).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<BTreeMap<String, JmapCalendarRights>>,
+}
+
+/// Patch object for `Calendar/set` update requests (RFC 8620 §5.3).
+///
+/// A `None` field is left unchanged; on a nullable property `Some(None)`
+/// clears it (`null`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapCalendarUpdate {
+    /// The user-visible calendar name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<String>>,
+    /// CSS colour; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Option<String>>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the calendar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Whether the calendar's events are displayed by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_visible: Option<bool>,
+    /// Which of the calendar's events count towards availability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_in_availability: Option<JmapCalendarAvailability>,
+    /// IANA time zone id; `Some(None)` falls back to the account's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<Option<String>>,
+    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<Option<BTreeMap<String, JmapCalendarRights>>>,
+}
+
 /// Arguments for a `Calendar/set` request.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -333,54 +335,4 @@ struct CalendarSetRequest {
     account_id: String,
     #[serde(flatten)]
     args: JmapCalendarSetArgs,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use serde_json::{from_value, json};
-
-    use crate::calendars::calendar::set::{JmapCalendarSetItemError, JmapCalendarUpdate};
-
-    #[test]
-    fn update_clears_a_nullable_property() {
-        let patch = JmapCalendarUpdate {
-            description: Some(None),
-            color: Some(None),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            serde_json::to_value(patch).unwrap(),
-            json!({ "description": null, "color": null })
-        );
-    }
-
-    #[test]
-    fn a_refusal_reads_as_its_type_and_description() {
-        let refused: JmapCalendarSetItemError = from_value(json!({
-            "type": "calendarHasEvent",
-            "description": "d",
-        }))
-        .unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapCalendarSetItemError::CalendarHasEvent { .. }
-        ));
-        assert_eq!(refused.to_string(), "JMAP calendarHasEvent: d");
-    }
-
-    #[test]
-    fn an_unmodelled_error_keeps_its_type_and_description() {
-        let refused: JmapCalendarSetItemError =
-            from_value(json!({ "type": "overQuota", "description": "d" })).unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapCalendarSetItemError::Other { type_name, .. } if type_name == "overQuota"
-        ));
-        assert_eq!(refused.to_string(), "JMAP overQuota: d");
-    }
 }

@@ -1,3 +1,5 @@
+//! # RFC 8621
+//!
 //! RFC 8621: JMAP for Mail.
 
 use alloc::{string::String, vec::Vec};
@@ -56,70 +58,5 @@ impl JmapSession {
             .and_then(|account| account.account_capabilities.get(JMAP_MAIL_CAPABILITY))
             .and_then(|mail| serde_json::from_value(mail.clone()).ok())
             .unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-
-    use crate::rfc8621::*;
-
-    fn session(account_capabilities: Value) -> JmapSession {
-        serde_json::from_value(json!({
-            "username": "",
-            "accounts": {
-                "a1": {
-                    "name": "",
-                    "isPersonal": true,
-                    "isReadOnly": false,
-                    "accountCapabilities": account_capabilities,
-                },
-            },
-            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-            "capabilities": {"urn:ietf:params:jmap:mail": {}},
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "",
-            "uploadUrl": "",
-            "eventSourceUrl": "",
-            "state": "s1",
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn mail_limits_read_from_the_account_capability() {
-        let session = session(json!({
-            "urn:ietf:params:jmap:mail": {
-                "maxMailboxesPerEmail": null,
-                "maxMailboxDepth": 10,
-                "maxSizeMailboxName": 490,
-                "maxSizeAttachmentsPerEmail": 50000000,
-                "emailQuerySortOptions": ["receivedAt", "sentAt"],
-                "mayCreateTopLevelMailbox": true,
-            },
-        }));
-
-        let mail = session.mail_capability("a1");
-
-        assert_eq!(mail.max_mailboxes_per_email, None);
-        assert_eq!(mail.max_mailbox_depth, Some(10));
-        assert_eq!(mail.max_size_mailbox_name, Some(490));
-        assert_eq!(mail.max_size_attachments_per_email, Some(50_000_000));
-        assert_eq!(mail.email_query_sort_options, ["receivedAt", "sentAt"]);
-        assert_eq!(mail.may_create_top_level_mailbox, Some(true));
-    }
-
-    #[test]
-    fn no_mail_capability_reads_as_unknown() {
-        let session = session(json!({}));
-
-        let mail = session.mail_capability("a1");
-        assert_eq!(mail.max_mailbox_depth, None);
-        assert!(mail.email_query_sort_options.is_empty());
-        assert_eq!(mail.may_create_top_level_mailbox, None);
-
-        let unknown = session.mail_capability("a2");
-        assert_eq!(unknown.max_size_mailbox_name, None);
     }
 }

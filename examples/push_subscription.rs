@@ -1,3 +1,5 @@
+//! # Push subscription example
+//!
 //! Exercise the JMAP PushSubscription lifecycle (RFC 8620 §7.2) via the
 //! std-blocking [`JmapClientStd`]: list, create, verify, destroy.
 //!
@@ -41,7 +43,7 @@
 use std::env;
 
 use io_jmap::{
-    client::{JmapClient, JmapClientStd},
+    client::{JmapClient, std::JmapClientStd},
     rfc8620::push_subscription::{
         get::JmapPushSubscriptionGetOptions,
         set::{

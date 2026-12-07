@@ -1,3 +1,5 @@
+//! # VacationResponse/set
+//!
 //! JMAP `VacationResponse/set` coroutine (RFC 8621 §8.3): updates the singleton
 //! VacationResponse (id `"singleton"`).
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::vacation_response::set::JmapVacationResponseUpdate,
 //! };
 //! use secrecy::SecretString;
@@ -47,33 +49,6 @@ use crate::{
         vacation_response::{JMAP_VACATION_RESPONSE_CAPABILITY, JmapVacationResponse},
     },
 };
-
-/// Patch object for `VacationResponse/set` update (RFC 8621 §8).
-///
-/// A `None` field is left unchanged, `Some(None)` clears it (`null`), as
-/// RFC 8620 §5.3 patches a property.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapVacationResponseUpdate {
-    /// Whether the vacation response is sent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_enabled: Option<bool>,
-    /// RFC 3339 start of the vacation period.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from_date: Option<Option<String>>,
-    /// RFC 3339 end of the vacation period.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub to_date: Option<Option<String>>,
-    /// Subject of the auto-reply message.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject: Option<Option<String>>,
-    /// Plaintext body of the auto-reply message.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_body: Option<Option<String>>,
-    /// HTML body of the auto-reply message.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub html_body: Option<Option<String>>,
-}
 
 /// Per-object error returned in `VacationResponse/set` responses
 /// (RFC 8621 §8).
@@ -191,6 +166,33 @@ impl From<JmapMethodError> for JmapVacationResponseSetError {
     }
 }
 
+/// Patch object for `VacationResponse/set` update (RFC 8621 §8).
+///
+/// A `None` field is left unchanged, `Some(None)` clears it (`null`), as
+/// RFC 8620 §5.3 patches a property.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapVacationResponseUpdate {
+    /// Whether the vacation response is sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_enabled: Option<bool>,
+    /// RFC 3339 start of the vacation period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_date: Option<Option<String>>,
+    /// RFC 3339 end of the vacation period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_date: Option<Option<String>>,
+    /// Subject of the auto-reply message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Option<String>>,
+    /// Plaintext body of the auto-reply message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_body: Option<Option<String>>,
+    /// HTML body of the auto-reply message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_body: Option<Option<String>>,
+}
+
 jmap_call_error!(JmapVacationResponseSetError);
 
 /// Successful output of [`jmap_vacation_response_set`].
@@ -274,99 +276,4 @@ struct VacationResponseSetResponse {
     #[serde(default)]
     updated: Option<BTreeMap<String, Option<serde_json::Value>>>,
     not_updated: Option<BTreeMap<String, serde_json::Value>>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_http::coroutine::Http;
-
-    use crate::{rfc8621::vacation_response::set::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    /// A field left `None` stays out of the patch, `Some(None)` clears it.
-    #[test]
-    fn a_cleared_field_is_sent_as_null() {
-        let patch = JmapVacationResponseUpdate {
-            subject: Some(None),
-            text_body: Some(Some("away".into())),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            serde_json::to_value(&patch).unwrap(),
-            serde_json::json!({ "subject": null, "textBody": "away" })
-        );
-    }
-
-    /// Fastmail answers `newState: null` to an update it applied, echoing
-    /// the properties it was sent as a partial object.
-    #[test]
-    fn a_null_new_state_reads_as_empty() {
-        let out = set(br#"{
-            "methodResponses": [["VacationResponse/set", {
-                "accountId": "a1", "oldState": null, "newState": null,
-                "updated": {"singleton": {"fromDate": null}}
-            }, "c0"]],
-            "sessionState": "s1"
-        }"#)
-        .expect("the update did not complete");
-
-        assert!(out.new_state.is_empty());
-        assert!(out.updated.is_none());
-    }
-
-    #[test]
-    fn a_refused_update_returns_an_error() {
-        let err = set(br#"{
-            "methodResponses": [["VacationResponse/set", {
-                "accountId": "a1", "oldState": "v1", "newState": "v1",
-                "updated": null,
-                "notUpdated": {"singleton": {
-                    "type": "invalidProperties", "properties": ["toDate"]
-                }}
-            }, "c0"]],
-            "sessionState": "s1"
-        }"#)
-        .expect_err("the refusal read as a success");
-
-        assert!(matches!(
-            &err,
-            JmapVacationResponseSetError::NotUpdated(
-                JmapVacationResponseSetItemError::InvalidProperties { properties, .. }
-            ) if properties == &["toDate"]
-        ));
-        assert_eq!(
-            err.to_string(),
-            "JMAP VacationResponse/set failed: JMAP invalidProperties [toDate]"
-        );
-    }
-
-    /// Runs one `VacationResponse/set` against the response `body`.
-    fn set(body: &[u8]) -> Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError> {
-        script(update(), vec![ok(body)]).output
-    }
-
-    async fn update() -> Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError> {
-        let session: JmapSession = serde_json::from_value(serde_json::json!({
-            "username": "",
-            "accounts": {},
-            "primaryAccounts": { "urn:ietf:params:jmap:mail": "a1" },
-            "capabilities": {},
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "",
-            "uploadUrl": "",
-            "eventSourceUrl": "",
-            "state": "",
-        }))
-        .unwrap();
-        let patch = JmapVacationResponseUpdate {
-            is_enabled: Some(false),
-            ..Default::default()
-        };
-        let auth = SecretString::from("Bearer t");
-        jmap_vacation_response_set(IO, &session, &auth, patch).await
-    }
 }

@@ -1,3 +1,5 @@
+//! # Emails
+//!
 //! JMAP for Mail: Email (RFC 8621 §4).
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};

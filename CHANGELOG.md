@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING**: Renamed `JmapClientStdConnectOptions` to `JmapClientConnectOptions`: the options hold pimalaya-stream's TLS and proxy settings and name no runtime.
+- **BREAKING**: Split the `client` module by concern, with no re-export: the traits and `IO` stay in `client`, the error moved to `client::error::JmapClientError`, the options to `client::connect::JmapClientConnectOptions` and the blocking client to `client::std::JmapClientStd`.
 - **BREAKING**: Wrote every error by hand: the crate no longer depends on thiserror, and no error message repeats the message of the error it wraps, which `source()` alone returns, so a caller prints the whole cause by walking the source chain. A method's error reads "JMAP Mailbox/get failed" above the generic coroutine's ("send request", "method call refused", "serialize args"), above `JmapSendError` and io-http's error; `JmapSendError::Request` and the `QueryMethod` and `GetMethod` variants of the batched queries return the server's problem (`JmapRequestError`, `JmapMethodError`) as their source instead of printing it. The variants, their fields and the `From` impls are unchanged.
 - **BREAKING**: Added `JmapSessionGetError::InsecureUrl`: `jmap_session_get` refuses a session fetched over https whose `apiUrl`, `downloadUrl`, `uploadUrl` or `eventSourceUrl` names another scheme, to which the credential would go in clear. A session fetched over plain http, the caller's choice, is read as before.
 - Raised the minimum supported Rust version to 1.92, the family's single MSRV, the threshold io-imap's and io-smtp's async clients need.

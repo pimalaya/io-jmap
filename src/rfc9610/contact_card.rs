@@ -1,3 +1,5 @@
+//! # Contact cards
+//!
 //! JMAP for Contacts: ContactCard (RFC 9610 §3).
 
 use alloc::{collections::BTreeMap, string::String};

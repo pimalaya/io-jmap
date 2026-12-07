@@ -1,3 +1,5 @@
+//! # Session example
+//!
 //! Resolve a JMAP session via the std-blocking [`JmapClientStd`].
 //!
 //! The example takes its TLS provider from the dev-dependency on
@@ -14,7 +16,7 @@
 
 use std::env;
 
-use io_jmap::client::{JmapClient, JmapClientStd};
+use io_jmap::client::{JmapClient, std::JmapClientStd};
 use secrecy::SecretString;
 use url::Url;
 

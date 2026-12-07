@@ -1,3 +1,5 @@
+//! # Live test flow
+//!
 //! Shared helpers for provider integration tests.
 //!
 //! Each test drives the std client against a live JMAP server. Call
@@ -35,7 +37,7 @@ use std::{
 };
 
 use io_jmap::{
-    client::{JmapClient, JmapClientStd},
+    client::{JmapClient, std::JmapClientStd},
     rfc8621::{
         email::{get::*, import::*, query::*, set::*},
         mailbox::{get::*, query::*, set::*},

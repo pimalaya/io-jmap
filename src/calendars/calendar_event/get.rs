@@ -1,3 +1,5 @@
+//! # CalendarEvent/get
+//!
 //! JMAP `CalendarEvent/get` coroutine (draft-ietf-jmap-calendars-27):
 //! builds its own method call, the recurrence-expansion window and the
 //! participant reduction being arguments the generic [`jmap_get`] has no
@@ -8,7 +10,7 @@
 //! ```rust,no_run
 //! use io_jmap::{
 //!     calendars::calendar_event::get::JmapCalendarEventGetOptions,
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //! };
 //! use secrecy::SecretString;
 //! use url::Url;

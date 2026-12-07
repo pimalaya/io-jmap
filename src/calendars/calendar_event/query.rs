@@ -1,3 +1,5 @@
+//! # CalendarEvent/query
+//!
 //! Batched JMAP `CalendarEvent/query` + `CalendarEvent/get` coroutine
 //! (draft-ietf-jmap-calendars-27): single HTTP request, server-side
 //! `#ids` back-reference resolves the get against the query results.
@@ -13,7 +15,7 @@
 //!     calendars::calendar_event::query::{
 //!         JmapCalendarEventFilter, JmapCalendarEventQueryOptions,
 //!     },
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //! };
 //! use secrecy::SecretString;
 //! use url::Url;
@@ -56,6 +58,73 @@ use crate::{
         session::{JmapSession, JmapSessionAccountError},
     },
 };
+
+/// Failure causes during a batched JMAP `CalendarEvent/query` +
+/// `CalendarEvent/get` flow.
+#[derive(Debug)]
+pub enum JmapCalendarEventQueryError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The response carried no query response.
+    MissingQueryResponse,
+    /// The response carried no get response.
+    MissingGetResponse,
+    /// The inner send coroutine failed.
+    Send(JmapSendError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The query response could not be parsed.
+    ParseQueryResponse(serde_json::Error),
+    /// The get response could not be parsed.
+    ParseGetResponse(serde_json::Error),
+    /// The server returned a method-level error for the query call.
+    QueryMethod(JmapMethodError),
+    /// The server returned a method-level error for the get call.
+    GetMethod(JmapMethodError),
+}
+
+impl fmt::Display for JmapCalendarEventQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP CalendarEvent/query failed"),
+            Self::MissingQueryResponse => f.write_str("JMAP CalendarEvent/query failed: missing CalendarEvent/query response in method_responses"),
+            Self::MissingGetResponse => f.write_str("JMAP CalendarEvent/query failed: missing CalendarEvent/get response in method_responses"),
+            Self::Send(..) => f.write_str("JMAP CalendarEvent/query failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP CalendarEvent/query failed: serialize args"),
+            Self::ParseQueryResponse(..) => f.write_str("JMAP CalendarEvent/query failed: parse CalendarEvent/query response"),
+            Self::ParseGetResponse(..) => f.write_str("JMAP CalendarEvent/query failed: parse CalendarEvent/get response"),
+            Self::QueryMethod(..) => f.write_str("JMAP CalendarEvent/query failed: CalendarEvent/query"),
+            Self::GetMethod(..) => f.write_str("JMAP CalendarEvent/query failed: CalendarEvent/get"),
+        }
+    }
+}
+
+impl Error for JmapCalendarEventQueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseQueryResponse(err) => Some(err),
+            Self::ParseGetResponse(err) => Some(err),
+            Self::QueryMethod(err) => Some(err),
+            Self::GetMethod(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarEventQueryError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapCalendarEventQueryError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
 
 /// Filter for `CalendarEvent/query` (draft-ietf-jmap-calendars); all
 /// specified conditions must apply.
@@ -139,73 +208,6 @@ pub struct JmapCalendarEventSortComparator {
     /// Ascending if `None` or `Some(true)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_ascending: Option<bool>,
-}
-
-/// Failure causes during a batched JMAP `CalendarEvent/query` +
-/// `CalendarEvent/get` flow.
-#[derive(Debug)]
-pub enum JmapCalendarEventQueryError {
-    /// The session names no account to address the call to.
-    Account(JmapSessionAccountError),
-    /// The response carried no query response.
-    MissingQueryResponse,
-    /// The response carried no get response.
-    MissingGetResponse,
-    /// The inner send coroutine failed.
-    Send(JmapSendError),
-    /// The method arguments could not be serialized.
-    SerializeArgs(serde_json::Error),
-    /// The query response could not be parsed.
-    ParseQueryResponse(serde_json::Error),
-    /// The get response could not be parsed.
-    ParseGetResponse(serde_json::Error),
-    /// The server returned a method-level error for the query call.
-    QueryMethod(JmapMethodError),
-    /// The server returned a method-level error for the get call.
-    GetMethod(JmapMethodError),
-}
-
-impl fmt::Display for JmapCalendarEventQueryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Account(..) => f.write_str("JMAP CalendarEvent/query failed"),
-            Self::MissingQueryResponse => f.write_str("JMAP CalendarEvent/query failed: missing CalendarEvent/query response in method_responses"),
-            Self::MissingGetResponse => f.write_str("JMAP CalendarEvent/query failed: missing CalendarEvent/get response in method_responses"),
-            Self::Send(..) => f.write_str("JMAP CalendarEvent/query failed"),
-            Self::SerializeArgs(..) => f.write_str("JMAP CalendarEvent/query failed: serialize args"),
-            Self::ParseQueryResponse(..) => f.write_str("JMAP CalendarEvent/query failed: parse CalendarEvent/query response"),
-            Self::ParseGetResponse(..) => f.write_str("JMAP CalendarEvent/query failed: parse CalendarEvent/get response"),
-            Self::QueryMethod(..) => f.write_str("JMAP CalendarEvent/query failed: CalendarEvent/query"),
-            Self::GetMethod(..) => f.write_str("JMAP CalendarEvent/query failed: CalendarEvent/get"),
-        }
-    }
-}
-
-impl Error for JmapCalendarEventQueryError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Account(err) => Some(err),
-            Self::Send(err) => Some(err),
-            Self::SerializeArgs(err) => Some(err),
-            Self::ParseQueryResponse(err) => Some(err),
-            Self::ParseGetResponse(err) => Some(err),
-            Self::QueryMethod(err) => Some(err),
-            Self::GetMethod(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<JmapSessionAccountError> for JmapCalendarEventQueryError {
-    fn from(err: JmapSessionAccountError) -> Self {
-        Self::Account(err)
-    }
-}
-
-impl From<JmapSendError> for JmapCalendarEventQueryError {
-    fn from(err: JmapSendError) -> Self {
-        Self::Send(err)
-    }
 }
 
 /// Options for [`jmap_calendar_event_query`].

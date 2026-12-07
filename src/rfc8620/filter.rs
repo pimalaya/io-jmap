@@ -1,3 +1,5 @@
+//! # Filters
+//!
 //! JMAP filter combinator (RFC 8620 §5.5): a protocol-specific condition or
 //! a logical AND / OR / NOT over sub-filters.
 
@@ -17,12 +19,6 @@ pub enum JmapFilter<C> {
     Operator(JmapFilterOperator<C>),
     /// A protocol-specific filter condition.
     Condition(C),
-}
-
-impl<C> From<C> for JmapFilter<C> {
-    fn from(condition: C) -> Self {
-        JmapFilter::Condition(condition)
-    }
 }
 
 impl<C> JmapFilter<C> {
@@ -52,6 +48,12 @@ impl<C> JmapFilter<C> {
     }
 }
 
+impl<C> From<C> for JmapFilter<C> {
+    fn from(condition: C) -> Self {
+        JmapFilter::Condition(condition)
+    }
+}
+
 /// Logical combinator over a list of sub-filters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,86 +74,4 @@ pub enum JmapFilterOperatorKind {
     Or,
     /// No condition may match.
     Not,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::String, vec};
-
-    use serde::{Deserialize, Serialize};
-    use serde_json::json;
-
-    use crate::rfc8620::filter::*;
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    struct Cond {
-        from: Option<String>,
-    }
-
-    #[test]
-    fn condition_serializes_flat() {
-        let f: JmapFilter<Cond> = JmapFilter::Condition(Cond {
-            from: Some("alice".into()),
-        });
-        assert_eq!(
-            serde_json::to_value(&f).unwrap(),
-            json!({ "from": "alice" })
-        );
-    }
-
-    #[test]
-    fn and_serializes_with_operator_key() {
-        let f: JmapFilter<Cond> = JmapFilter::and(vec![
-            JmapFilter::Condition(Cond {
-                from: Some("a".into()),
-            }),
-            JmapFilter::Condition(Cond {
-                from: Some("b".into()),
-            }),
-        ]);
-        assert_eq!(
-            serde_json::to_value(&f).unwrap(),
-            json!({
-                "operator": "AND",
-                "conditions": [
-                    { "from": "a" },
-                    { "from": "b" },
-                ],
-            }),
-        );
-    }
-
-    #[test]
-    fn not_wraps_a_single_subfilter() {
-        let f: JmapFilter<Cond> = JmapFilter::not(vec![JmapFilter::Condition(Cond {
-            from: Some("a".into()),
-        })]);
-        assert_eq!(
-            serde_json::to_value(&f).unwrap(),
-            json!({
-                "operator": "NOT",
-                "conditions": [{ "from": "a" }],
-            }),
-        );
-    }
-
-    #[test]
-    fn deserialize_discriminates_on_operator_key() {
-        let v = json!({ "from": "alice" });
-        let f: JmapFilter<Cond> = serde_json::from_value(v).unwrap();
-        assert!(matches!(f, JmapFilter::Condition(Cond { from: Some(_) })));
-
-        let v = json!({
-            "operator": "OR",
-            "conditions": [{ "from": "a" }, { "from": "b" }],
-        });
-        let f: JmapFilter<Cond> = serde_json::from_value(v).unwrap();
-        assert!(matches!(
-            f,
-            JmapFilter::Operator(JmapFilterOperator {
-                operator: JmapFilterOperatorKind::Or,
-                ..
-            })
-        ));
-    }
 }

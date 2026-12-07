@@ -1,3 +1,5 @@
+//! # AddressBook/changes
+//!
 //! JMAP `AddressBook/changes` coroutine (RFC 9610 §2.2): wraps the generic
 //! [`jmap_changes`] with the JMAP-Contacts capability set.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc9610::address_book::changes::JmapAddressBookChangesOptions,
 //! };
 //! use secrecy::SecretString;

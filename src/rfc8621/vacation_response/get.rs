@@ -1,10 +1,12 @@
+//! # VacationResponse/get
+//!
 //! JMAP `VacationResponse/get` coroutine (RFC 8621 §8.2): the generic
 //! [`jmap_get_send`] for the singleton `JmapVacationResponse` object.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, JmapClientStd};
+//! use io_jmap::client::{JmapClient, std::JmapClientStd};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!

@@ -1,12 +1,12 @@
-//! Tests for JMAP for Calendars (draft-ietf-jmap-calendars).
+//! # Calendars tests
 //!
-//! All tests run JMAP coroutines on a scripted host answering their HTTP
-//! request with a pre-crafted in-memory response. No network connection is
-//! made. Each helper returns the request the coroutine sent next to its
-//! output, so a test can assert on the request it built as well as on the
-//! response it decoded.
+//! JMAP for Calendars (draft-ietf-jmap-calendars) through the public API: the
+//! coroutines on a scripted host answering with canned HTTP responses, no
+//! network, each helper giving the request sent beside the output.
 
-mod script;
+extern crate alloc;
+
+mod scripted;
 
 use io_free::io::Io;
 use io_http::coroutine::Http;
@@ -51,9 +51,11 @@ use io_jmap::{
 };
 use secrecy::SecretString;
 
-use crate::script::{body, ok, script};
+use crate::scripted::{body, ok, script};
 
 /// A minimal session object with a single calendar account `acc1`.
+const IO: Io<Http> = Io::new();
+
 const SESSION_JSON: &[u8] = br#"{
   "username": "user@example.com",
   "accounts": {
@@ -86,8 +88,6 @@ fn make_session() -> JmapSession {
 fn make_token() -> SecretString {
     SecretString::from("Bearer test-token")
 }
-
-const IO: Io<Http> = Io::new();
 
 type Outcome<T, E> = (String, Result<T, E>);
 
@@ -761,5 +761,325 @@ fn calendar_event_set_state_mismatch() {
             ))),
         ) => assert_eq!(err.to_string(), "JMAP stateMismatch"),
         (_, other) => panic!("unexpected result: {other:?}"),
+    }
+}
+
+mod calendar_set {
+    use alloc::string::ToString;
+
+    use io_jmap::calendars::calendar::set::{JmapCalendarSetItemError, JmapCalendarUpdate};
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn update_clears_a_nullable_property() {
+        let patch = JmapCalendarUpdate {
+            description: Some(None),
+            color: Some(None),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "description": null, "color": null })
+        );
+    }
+
+    #[test]
+    fn a_refusal_reads_as_its_type_and_description() {
+        let refused: JmapCalendarSetItemError = from_value(json!({
+            "type": "calendarHasEvent",
+            "description": "d",
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            refused,
+            JmapCalendarSetItemError::CalendarHasEvent { .. }
+        ));
+        assert_eq!(refused.to_string(), "JMAP calendarHasEvent: d");
+    }
+
+    #[test]
+    fn an_unmodelled_error_keeps_its_type_and_description() {
+        let refused: JmapCalendarSetItemError =
+            from_value(json!({ "type": "overQuota", "description": "d" })).unwrap();
+
+        assert!(matches!(
+            &refused,
+            JmapCalendarSetItemError::Other { type_name, .. } if type_name == "overQuota"
+        ));
+        assert_eq!(refused.to_string(), "JMAP overQuota: d");
+    }
+}
+
+mod calendar_event_set {
+    use alloc::string::String;
+
+    use io_jmap::calendars::calendar_event::set::JmapCalendarEventPatch;
+    use serde_json::{Map, Value, json};
+
+    fn object(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(object) => object,
+            _ => panic!("not an object"),
+        }
+    }
+
+    #[test]
+    fn a_member_changed_goes_whole() {
+        let base = object(json!({ "uid": "u", "title": "Standup", "duration": "PT30M" }));
+        let staged = object(json!({ "uid": "u", "title": "Daily", "duration": "PT30M" }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "title": "Daily" })
+        );
+        assert!(JmapCalendarEventPatch::diff(&base, &base).0.is_empty());
+    }
+
+    #[test]
+    fn a_member_removed_is_nulled_but_never_the_uid() {
+        let base = object(json!({ "uid": "u", "title": "Standup" }));
+        let staged = object(json!({}));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "title": null })
+        );
+    }
+
+    #[test]
+    fn a_first_override_sets_the_member_whole() {
+        let base = object(json!({ "uid": "u" }));
+        let staged = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": { "2026-10-08T09:00:00": { "title": "Moved" } },
+        }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "recurrenceOverrides": { "2026-10-08T09:00:00": { "title": "Moved" } } })
+        );
+    }
+
+    #[test]
+    fn overrides_are_patched_one_recurrence_id_at_a_time() {
+        let base = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": {
+                "2026-10-08T09:00:00": { "title": "Moved" },
+                "2026-10-15T09:00:00": { "excluded": true },
+                "a/b~c": { "title": "Escaped" },
+            },
+        }));
+        let staged = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": {
+                "2026-10-08T09:00:00": { "title": "Moved again" },
+                "2026-10-15T09:00:00": { "excluded": true },
+                "2026-10-22T09:00:00": { "excluded": true },
+            },
+        }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({
+                "recurrenceOverrides/2026-10-08T09:00:00": { "title": "Moved again" },
+                "recurrenceOverrides/2026-10-22T09:00:00": { "excluded": true },
+                "recurrenceOverrides/a~1b~0c": null,
+            })
+        );
+    }
+
+    #[test]
+    fn overrides_removed_whole_are_nulled_whole() {
+        let base = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": { "2026-10-08T09:00:00": { "title": "Moved" } },
+        }));
+        let staged = object(json!({ "uid": "u" }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "recurrenceOverrides": null })
+        );
+    }
+}
+
+#[cfg(feature = "ical")]
+mod calendar_event_ical {
+    use alloc::string::{String, ToString};
+    #[cfg(feature = "client")]
+    use alloc::vec::Vec;
+
+    use ical::tree::cst::IcalCst;
+    use serde_json::{Map, Value};
+
+    #[cfg(feature = "client")]
+    use io_jmap::calendars::calendar_event::set::JmapCalendarEventPatch;
+    use io_jmap::calendars::calendar_event::{JmapCalendarEvent, ical::JmapCalendarEventIcalError};
+
+    const NEW_ENTRY: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Pimalaya//Test//EN\r\n\
+        BEGIN:VEVENT\r\nUID:lunch\r\nDTSTAMP:20261009T080000Z\r\n\
+        DTSTART;TZID=Europe/Paris:20261012T120000\r\nDURATION:PT1H\r\nSUMMARY:Lunch\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    /// A weekly standup series, with one occurrence moved.
+    const SERIES: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Pimalaya//Test//EN\r\n\
+        BEGIN:VEVENT\r\nUID:standup\r\nDTSTAMP:20261009T080000Z\r\n\
+        DTSTART;TZID=Europe/Paris:20261001T090000\r\nDURATION:PT30M\r\n\
+        SUMMARY:Standup\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:standup\r\nDTSTAMP:20261009T080000Z\r\n\
+        RECURRENCE-ID;TZID=Europe/Paris:20261008T090000\r\n\
+        DTSTART;TZID=Europe/Paris:20261008T100000\r\nDURATION:PT30M\r\n\
+        SUMMARY:Standup, later\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    fn event(ical: &str) -> Result<Map<String, Value>, JmapCalendarEventIcalError> {
+        let cst = IcalCst::parse(ical).unwrap();
+        JmapCalendarEvent::from_ical(&cst.decode()).map(|event| event.event)
+    }
+
+    #[cfg(feature = "client")]
+    fn keys(patch: &JmapCalendarEventPatch) -> Vec<&str> {
+        patch.0.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn an_event_converts_back_to_its_calendar_object() {
+        let cst = IcalCst::parse(SERIES).unwrap();
+        let mut event = JmapCalendarEvent::from_ical(&cst.decode()).unwrap();
+        event.id = Some("e1".into());
+
+        let ical = event.to_ical().unwrap();
+
+        assert!(ical.contains("UID:standup\r\n"), "{ical}");
+        assert!(ical.contains("RRULE:FREQ=WEEKLY\r\n"), "{ical}");
+        assert!(
+            ical.contains("RECURRENCE-ID;TZID=Europe/Paris:20261008T090000\r\n"),
+            "{ical}"
+        );
+        assert!(ical.contains("SUMMARY:Standup\\, later\r\n"), "{ical}");
+        assert!(!ical.contains("e1"), "{ical}");
+    }
+
+    #[test]
+    fn one_event_converts_to_its_entry() {
+        let cst = IcalCst::parse(NEW_ENTRY).unwrap();
+        let event = JmapCalendarEvent::from_ical(&cst.decode()).unwrap();
+
+        assert_eq!(event.id, None);
+        assert!(event.calendar_ids.is_empty());
+        assert_eq!(event.event["@type"], "Event");
+        assert_eq!(event.event["uid"], "lunch");
+        assert_eq!(event.event["title"], "Lunch");
+        assert_eq!(event.event["start"], "2026-10-12T12:00:00");
+        assert_eq!(event.event["timeZone"], "Europe/Paris");
+    }
+
+    #[test]
+    fn a_series_is_written_as_a_jscalendar_2_0_object_without_its_method() {
+        let series = NEW_ENTRY
+            .replace("VERSION:2.0\r\n", "VERSION:2.0\r\nMETHOD:REQUEST\r\n")
+            .replace(
+                "SUMMARY:Lunch\r\n",
+                "SUMMARY:Lunch\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\n\
+                 ORGANIZER:mailto:jane@example.com\r\nATTENDEE;CN=Ada:mailto:ada@example.com\r\n",
+            );
+
+        let event = event(&series).unwrap();
+
+        assert!(event.get("method").is_none(), "{event:?}");
+        assert_eq!(event.get("version"), Some(&Value::from("2.0")));
+        assert_eq!(event["recurrenceRule"]["frequency"], "weekly");
+        assert_eq!(event["recurrenceRule"]["count"], 4);
+        assert!(event.get("recurrenceRules").is_none(), "{event:?}");
+        assert_eq!(event["organizerCalendarAddress"], "mailto:jane@example.com");
+        let ada = event["participants"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|participant| participant["name"] == "Ada")
+            .expect("the attendee");
+        assert_eq!(ada["calendarAddress"], "mailto:ada@example.com");
+    }
+
+    #[test]
+    fn an_override_folds_into_recurrence_overrides() {
+        let event = event(SERIES).unwrap();
+
+        let over = &event["recurrenceOverrides"]["2026-10-08T09:00:00"];
+        assert_eq!(over["start"], "2026-10-08T10:00:00", "{over}");
+        assert_eq!(over["title"], "Standup, later", "{over}");
+    }
+
+    #[test]
+    fn an_object_of_two_events_is_refused() {
+        let two = NEW_ENTRY.replace(
+            "END:VEVENT\r\n",
+            "END:VEVENT\r\nBEGIN:VEVENT\r\nUID:other\r\nDTSTAMP:20261009T080000Z\r\n\
+             DTSTART:20261013T120000\r\nEND:VEVENT\r\n",
+        );
+        let none = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nEND:VCALENDAR\r\n";
+
+        for ical in [two.as_str(), none] {
+            let err = event(ical).unwrap_err();
+            assert!(
+                matches!(err, JmapCalendarEventIcalError::NotOneEvent),
+                "{err}"
+            );
+            assert_eq!(err.to_string(), "The calendar object is not one JMAP event");
+        }
+    }
+
+    #[test]
+    fn a_series_of_two_rules_is_refused() {
+        let rules = "SUMMARY:Lunch\r\nRRULE:FREQ=WEEKLY\r\nRRULE:FREQ=MONTHLY\r\n";
+        let err = event(&NEW_ENTRY.replace("SUMMARY:Lunch\r\n", rules)).unwrap_err();
+
+        assert!(
+            matches!(err, JmapCalendarEventIcalError::RecurrenceRules),
+            "{err}"
+        );
+        assert!(err.to_string().contains("one recurrence rule"), "{err}");
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn an_edit_patches_only_what_it_changed() {
+        let base = event(SERIES).unwrap();
+        let staged = event(&SERIES.replace("SUMMARY:Standup\r\n", "SUMMARY:Daily\r\n")).unwrap();
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(keys(&patch), ["title"]);
+        assert_eq!(patch.0["title"], "Daily");
+        assert!(JmapCalendarEventPatch::diff(&base, &base).0.is_empty());
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn an_occurrence_moved_again_patches_its_override_alone() {
+        let base = event(SERIES).unwrap();
+        let staged = event(&SERIES.replace(
+            "DTSTART;TZID=Europe/Paris:20261008T100000",
+            "DTSTART;TZID=Europe/Paris:20261008T110000",
+        ))
+        .unwrap();
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(keys(&patch), ["recurrenceOverrides/2026-10-08T09:00:00"]);
+        let over = &patch.0["recurrenceOverrides/2026-10-08T09:00:00"];
+        assert_eq!(over["start"], "2026-10-08T11:00:00", "{over}");
     }
 }

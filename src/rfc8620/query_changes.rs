@@ -1,3 +1,5 @@
+//! # Foo/queryChanges
+//!
 //! Generic JMAP `Foo/queryChanges` coroutine (RFC 8620 §5.6):
 //! [`jmap_query_changes`] sends a `since_query_state` cursor and decodes
 //! the removed and added id deltas.
@@ -44,15 +46,6 @@ use crate::rfc8620::{
     error::JmapMethodError,
     send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
 };
-
-/// A single added item in a `Foo/queryChanges` response (RFC 8620 §5.6).
-#[derive(Clone, Debug, Deserialize)]
-pub struct JmapAddedItem {
-    /// The id of the added object.
-    pub id: String,
-    /// The zero-based position of the object in the query results.
-    pub index: u64,
-}
 
 /// Failure causes during a JMAP `Foo/queryChanges` flow.
 #[derive(Debug)]
@@ -103,6 +96,15 @@ impl From<JmapMethodError> for JmapQueryChangesError {
     fn from(err: JmapMethodError) -> Self {
         Self::Method(err)
     }
+}
+
+/// A single added item in a `Foo/queryChanges` response (RFC 8620 §5.6).
+#[derive(Clone, Debug, Deserialize)]
+pub struct JmapAddedItem {
+    /// The id of the added object.
+    pub id: String,
+    /// The zero-based position of the object in the query results.
+    pub index: u64,
 }
 
 /// Options for [`jmap_query_changes`].
@@ -210,85 +212,4 @@ struct QueryChangesResponse {
     total: Option<u64>,
     removed: Vec<String>,
     added: Vec<JmapAddedItem>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_http::coroutine::{Http, HttpOutput};
-
-    use crate::{rfc8620::query_changes::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    fn run(reply: HttpOutput<'static>) -> Result<JmapQueryChangesOutput, JmapQueryChangesError> {
-        let auth = SecretString::from("Bearer test");
-        let url = "https://api.example.com/jmap/".parse().unwrap();
-        let query_changes = jmap_query_changes::<_, serde_json::Value, serde_json::Value>(
-            IO,
-            "a1".to_string(),
-            &auth,
-            &url,
-            "Email/queryChanges",
-            vec!["urn:ietf:params:jmap:mail".to_string()],
-            "qs1",
-            JmapQueryChangesOptions::default(),
-        );
-
-        script(query_changes, vec![reply]).output
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let body = br#"{
-            "methodResponses": [["Email/queryChanges", {"newQueryState":"qs2","removed":["e2"],"added":[{"id":"e1","index":0}]}, "c0"]],
-            "sessionState": "s2"
-        }"#;
-        let reply = ok(body);
-        let out = run(reply).unwrap();
-        assert_eq!(out.new_query_state, "qs2");
-        assert_eq!(out.removed, vec!["e2".to_string()]);
-        assert_eq!(out.added.len(), 1);
-    }
-
-    #[test]
-    fn method_error_returns_method_error() {
-        let body = br#"{
-            "methodResponses": [["error", {"type":"cannotCalculateChanges"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapQueryChangesError::Method(_)));
-    }
-
-    #[test]
-    fn missing_response_returns_missing_response() {
-        let reply = ok(br#"{"methodResponses":[], "sessionState":"s"}"#);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapQueryChangesError::MissingResponse));
-    }
-
-    #[test]
-    fn parse_error_returns_parse_response() {
-        let body = br#"{
-            "methodResponses": [["Email/queryChanges", {"newQueryState":42}, "c0"]],
-            "sessionState": "s"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapQueryChangesError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn total_optional_when_calculate_total_set() {
-        let body = br#"{
-            "methodResponses": [["Email/queryChanges", {"newQueryState":"qs2","removed":[],"added":[],"total":7}, "c0"]],
-            "sessionState": "s"
-        }"#;
-        let reply = ok(body);
-        let out = run(reply).unwrap();
-        assert_eq!(out.total, Some(7));
-    }
 }

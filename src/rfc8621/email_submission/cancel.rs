@@ -1,3 +1,5 @@
+//! # EmailSubmission cancel
+//!
 //! JMAP `EmailSubmission/set` cancel coroutine (RFC 8621 §7.5): patches
 //! `undoStatus: "canceled"` on each pending submission id.  Submissions not in
 //! `pending` state surface in `notUpdated`.
@@ -5,7 +7,7 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, JmapClientStd};
+//! use io_jmap::client::{JmapClient, std::JmapClientStd};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
@@ -44,17 +46,6 @@ use crate::{
         },
     },
 };
-
-/// Patch object for `EmailSubmission/set` update.
-///
-/// Only `undoStatus` can be updated (to `"canceled"`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmailSubmissionUpdate {
-    /// The new undo status.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub undo_status: Option<JmapUndoStatus>,
-}
 
 /// Failure causes during a JMAP `EmailSubmission/set` cancel flow.
 #[derive(Debug)]
@@ -121,6 +112,17 @@ impl From<JmapMethodError> for JmapEmailSubmissionCancelError {
     fn from(err: JmapMethodError) -> Self {
         Self::Method(err)
     }
+}
+
+/// Patch object for `EmailSubmission/set` update.
+///
+/// Only `undoStatus` can be updated (to `"canceled"`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailSubmissionUpdate {
+    /// The new undo status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_status: Option<JmapUndoStatus>,
 }
 
 jmap_call_error!(JmapEmailSubmissionCancelError);

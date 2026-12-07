@@ -1,3 +1,5 @@
+//! # Email/copy
+//!
 //! JMAP `Email/copy` coroutine (RFC 8621 §4.10): copies emails from one account
 //! into the current session account.
 //!
@@ -7,7 +9,7 @@
 //! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email::copy::JmapEmailCopyArgs,
 //! };
 //! use secrecy::SecretString;
@@ -52,22 +54,6 @@ use crate::{
     },
     rfc8621::{JMAP_MAIL_CAPABILITY, email::JmapEmail},
 };
-
-/// Arguments for copying a single email between accounts via `Email/copy`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmailCopyArgs {
-    /// Source email ID.
-    pub id: String,
-    /// `{ mailbox-id -> true }` for destination mailboxes.
-    pub mailbox_ids: BTreeMap<String, bool>,
-    /// Keywords on the copy (replaces source keywords).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keywords: Option<BTreeMap<String, bool>>,
-    /// RFC 3339 override for the copy's `receivedAt`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub received_at: Option<String>,
-}
 
 /// Per-object error returned in `Email/copy` responses (RFC 8621 §4.10).
 #[derive(Clone, Debug, Deserialize)]
@@ -220,6 +206,22 @@ impl From<JmapMethodError> for JmapEmailCopyError {
     fn from(err: JmapMethodError) -> Self {
         Self::Method(err)
     }
+}
+
+/// Arguments for copying a single email between accounts via `Email/copy`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailCopyArgs {
+    /// Source email ID.
+    pub id: String,
+    /// `{ mailbox-id -> true }` for destination mailboxes.
+    pub mailbox_ids: BTreeMap<String, bool>,
+    /// Keywords on the copy (replaces source keywords).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<BTreeMap<String, bool>>,
+    /// RFC 3339 override for the copy's `receivedAt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<String>,
 }
 
 jmap_call_error!(JmapEmailCopyError);

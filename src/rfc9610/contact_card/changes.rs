@@ -1,3 +1,5 @@
+//! # ContactCard/changes
+//!
 //! JMAP `ContactCard/changes` coroutine (RFC 9610 §3.2): wraps the generic
 //! [`jmap_changes`] with the JMAP-Contacts capability set.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc9610::contact_card::changes::JmapContactCardChangesOptions,
 //! };
 //! use secrecy::SecretString;

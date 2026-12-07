@@ -1,3 +1,5 @@
+//! # Email/query
+//!
 //! Batched JMAP `Email/query` + `Email/get` coroutine (RFC 8621 §4): a single
 //! HTTP request that runs `Email/query` to find matching ids and `Email/get`
 //! (via a Result Reference) to fetch their properties.
@@ -9,7 +11,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email::query::JmapEmailQueryOptions,
 //! };
 //! use secrecy::SecretString;
@@ -55,6 +57,76 @@ use crate::{
         email::{JmapEmail, JmapEmailProperty},
     },
 };
+
+/// Failure causes during a batched JMAP `Email/query` + `Email/get` flow.
+#[derive(Debug)]
+pub enum JmapEmailQueryError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The response carried no query response.
+    MissingQueryResponse,
+    /// The response carried no get response.
+    MissingGetResponse,
+    /// The inner send coroutine failed.
+    Send(JmapSendError),
+    /// The query response could not be parsed.
+    ParseQueryResponse(serde_json::Error),
+    /// The get response could not be parsed.
+    ParseGetResponse(serde_json::Error),
+    /// The server returned a method-level error for the query call.
+    QueryMethod(JmapMethodError),
+    /// The server returned a method-level error for the get call.
+    GetMethod(JmapMethodError),
+}
+
+impl fmt::Display for JmapEmailQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/query failed"),
+            Self::MissingQueryResponse => f.write_str(
+                "JMAP Email/query failed: missing Email/query response in method_responses",
+            ),
+            Self::MissingGetResponse => f.write_str(
+                "JMAP Email/query failed: missing Email/get response in method_responses",
+            ),
+            Self::Send(..) => f.write_str("JMAP Email/query failed"),
+            Self::ParseQueryResponse(..) => {
+                f.write_str("JMAP Email/query failed: parse Email/query response")
+            }
+            Self::ParseGetResponse(..) => {
+                f.write_str("JMAP Email/query failed: parse Email/get response")
+            }
+            Self::QueryMethod(..) => f.write_str("JMAP Email/query failed: Email/query"),
+            Self::GetMethod(..) => f.write_str("JMAP Email/query failed: Email/get"),
+        }
+    }
+}
+
+impl Error for JmapEmailQueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::ParseQueryResponse(err) => Some(err),
+            Self::ParseGetResponse(err) => Some(err),
+            Self::QueryMethod(err) => Some(err),
+            Self::GetMethod(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailQueryError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapEmailQueryError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
 
 /// Sort property for `Email/query` (RFC 8621 §4.4).
 #[derive(Clone, Debug, Serialize)]
@@ -184,76 +256,6 @@ impl JmapEmailComparator {
             collation: None,
             keyword: None,
         }
-    }
-}
-
-/// Failure causes during a batched JMAP `Email/query` + `Email/get` flow.
-#[derive(Debug)]
-pub enum JmapEmailQueryError {
-    /// The session names no account to address the call to.
-    Account(JmapSessionAccountError),
-    /// The response carried no query response.
-    MissingQueryResponse,
-    /// The response carried no get response.
-    MissingGetResponse,
-    /// The inner send coroutine failed.
-    Send(JmapSendError),
-    /// The query response could not be parsed.
-    ParseQueryResponse(serde_json::Error),
-    /// The get response could not be parsed.
-    ParseGetResponse(serde_json::Error),
-    /// The server returned a method-level error for the query call.
-    QueryMethod(JmapMethodError),
-    /// The server returned a method-level error for the get call.
-    GetMethod(JmapMethodError),
-}
-
-impl fmt::Display for JmapEmailQueryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Account(..) => f.write_str("JMAP Email/query failed"),
-            Self::MissingQueryResponse => f.write_str(
-                "JMAP Email/query failed: missing Email/query response in method_responses",
-            ),
-            Self::MissingGetResponse => f.write_str(
-                "JMAP Email/query failed: missing Email/get response in method_responses",
-            ),
-            Self::Send(..) => f.write_str("JMAP Email/query failed"),
-            Self::ParseQueryResponse(..) => {
-                f.write_str("JMAP Email/query failed: parse Email/query response")
-            }
-            Self::ParseGetResponse(..) => {
-                f.write_str("JMAP Email/query failed: parse Email/get response")
-            }
-            Self::QueryMethod(..) => f.write_str("JMAP Email/query failed: Email/query"),
-            Self::GetMethod(..) => f.write_str("JMAP Email/query failed: Email/get"),
-        }
-    }
-}
-
-impl Error for JmapEmailQueryError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Account(err) => Some(err),
-            Self::Send(err) => Some(err),
-            Self::ParseQueryResponse(err) => Some(err),
-            Self::ParseGetResponse(err) => Some(err),
-            Self::QueryMethod(err) => Some(err),
-            Self::GetMethod(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<JmapSessionAccountError> for JmapEmailQueryError {
-    fn from(err: JmapSessionAccountError) -> Self {
-        Self::Account(err)
-    }
-}
-
-impl From<JmapSendError> for JmapEmailQueryError {
-    fn from(err: JmapSendError) -> Self {
-        Self::Send(err)
     }
 }
 

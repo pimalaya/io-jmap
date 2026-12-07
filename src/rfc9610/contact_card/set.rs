@@ -1,3 +1,5 @@
+//! # ContactCard/set
+//!
 //! JMAP `ContactCard/set` coroutine (RFC 9610 §3.5): [`jmap_contact_card_set`]
 //! sends [`JmapContactCardSetArgs`] (create/update/destroy) through the
 //! generic [`jmap_set_send`] and decodes per-object
@@ -7,7 +9,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc9610::contact_card::set::JmapContactCardSetArgs,
 //! };
 //! use secrecy::SecretString;
@@ -43,13 +45,6 @@ use crate::{
     },
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::JmapContactCard},
 };
-
-/// Patch object for `ContactCard/set` update requests (RFC 8620 §5.3): JSON
-/// pointer paths mapped to their new values; a `null` value removes the
-/// pointed property.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(transparent)]
-pub struct JmapContactCardPatch(pub BTreeMap<String, serde_json::Value>);
 
 /// Per-object error returned in `ContactCard/set` responses (RFC 9610 §3.5).
 #[derive(Clone, Debug, Deserialize)]
@@ -165,6 +160,13 @@ impl From<JmapSetError> for JmapContactCardSetError {
         Self::Set(err)
     }
 }
+
+/// Patch object for `ContactCard/set` update requests (RFC 8620 §5.3): JSON
+/// pointer paths mapped to their new values; a `null` value removes the
+/// pointed property.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(transparent)]
+pub struct JmapContactCardPatch(pub BTreeMap<String, serde_json::Value>);
 
 /// Arguments for a `ContactCard/set` request.
 #[derive(Clone, Debug, Default, Serialize)]

@@ -1,3 +1,7 @@
+//! # Stalwart tests
+//!
+//! End-to-end JMAP tests against a local Stalwart server.
+
 use io_http::rfc7617::basic::HttpAuthBasic;
 
 mod common;

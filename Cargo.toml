@@ -47,7 +47,7 @@ required-features = ["client"]
 [[test]]
 name = "client"
 path = "tests/client.rs"
-required-features = ["std"]
+required-features = ["client"]
 
 [[test]]
 name = "common"
@@ -72,6 +72,11 @@ required-features = ["client"]
 [[test]]
 name = "rfc8621"
 path = "tests/rfc8621.rs"
+required-features = ["client"]
+
+[[test]]
+name = "rfc9610"
+path = "tests/rfc9610.rs"
 required-features = ["client"]
 
 [[test]]

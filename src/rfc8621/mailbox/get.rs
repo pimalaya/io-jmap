@@ -1,3 +1,5 @@
+//! # Mailbox/get
+//!
 //! JMAP `Mailbox/get` coroutine (RFC 8621 §2.5): the generic [`jmap_get`]
 //! with the JMAP-Mail capability set.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::mailbox::get::JmapMailboxGetOptions,
 //! };
 //! use secrecy::SecretString;

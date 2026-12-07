@@ -1,3 +1,5 @@
+//! # AddressBook/set
+//!
 //! JMAP `AddressBook/set` coroutine (RFC 9610 §2.3): [`jmap_address_book_set`]
 //! sends [`JmapAddressBookSetArgs`] (create/update/destroy plus the
 //! `onDestroyRemoveContents` and `onSuccessSetIsDefault` extra arguments)
@@ -8,7 +10,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc9610::address_book::set::JmapAddressBookSetArgs,
 //! };
 //! use secrecy::SecretString;
@@ -47,52 +49,6 @@ use crate::{
         address_book::{JmapAddressBook, JmapAddressBookRights},
     },
 };
-
-/// Client-settable subset of [`JmapAddressBook`] for `AddressBook/set`
-/// create requests (RFC 9610 §2). Server-assigned fields are excluded.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapAddressBookCreate {
-    /// The user-visible address book name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the address book.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Principal id to rights map (RFC 9670).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<BTreeMap<String, JmapAddressBookRights>>,
-}
-
-/// Patch object for `AddressBook/set` update requests (RFC 8620 §5.3).
-///
-/// A `None` field is left unchanged; on a nullable property `Some(None)`
-/// clears it (`null`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapAddressBookUpdate {
-    /// The user-visible address book name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<Option<String>>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the address book.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<Option<BTreeMap<String, JmapAddressBookRights>>>,
-}
 
 /// Per-object error returned in `AddressBook/set` responses (RFC 9610 §2.3).
 ///
@@ -215,6 +171,52 @@ impl From<JmapSetError> for JmapAddressBookSetError {
     }
 }
 
+/// Client-settable subset of [`JmapAddressBook`] for `AddressBook/set`
+/// create requests (RFC 9610 §2). Server-assigned fields are excluded.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapAddressBookCreate {
+    /// The user-visible address book name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the address book.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Principal id to rights map (RFC 9670).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<BTreeMap<String, JmapAddressBookRights>>,
+}
+
+/// Patch object for `AddressBook/set` update requests (RFC 8620 §5.3).
+///
+/// A `None` field is left unchanged; on a nullable property `Some(None)`
+/// clears it (`null`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapAddressBookUpdate {
+    /// The user-visible address book name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<String>>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the address book.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<Option<BTreeMap<String, JmapAddressBookRights>>>,
+}
+
 /// Arguments for an `AddressBook/set` request.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -310,54 +312,4 @@ struct AddressBookSetRequest {
     account_id: String,
     #[serde(flatten)]
     args: JmapAddressBookSetArgs,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use serde_json::{from_value, json};
-
-    use crate::rfc9610::address_book::set::{JmapAddressBookSetItemError, JmapAddressBookUpdate};
-
-    #[test]
-    fn update_clears_a_nullable_property() {
-        let patch = JmapAddressBookUpdate {
-            description: Some(None),
-            share_with: Some(None),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            serde_json::to_value(patch).unwrap(),
-            json!({ "description": null, "shareWith": null })
-        );
-    }
-
-    #[test]
-    fn a_refusal_reads_as_its_type_and_description() {
-        let refused: JmapAddressBookSetItemError = from_value(json!({
-            "type": "addressBookHasContents",
-            "description": "d",
-        }))
-        .unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapAddressBookSetItemError::AddressBookHasContents { .. }
-        ));
-        assert_eq!(refused.to_string(), "JMAP addressBookHasContents: d");
-    }
-
-    #[test]
-    fn an_unmodelled_error_keeps_its_type_and_description() {
-        let refused: JmapAddressBookSetItemError =
-            from_value(json!({ "type": "overQuota", "description": "d" })).unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapAddressBookSetItemError::Other { type_name, .. } if type_name == "overQuota"
-        ));
-        assert_eq!(refused.to_string(), "JMAP overQuota: d");
-    }
 }

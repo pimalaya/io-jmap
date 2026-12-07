@@ -1,3 +1,5 @@
+//! # Calendar events
+//!
 //! JMAP for Calendars: CalendarEvent (draft-ietf-jmap-calendars-27).
 
 use alloc::{collections::BTreeMap, string::String};

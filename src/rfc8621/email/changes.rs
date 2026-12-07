@@ -1,3 +1,5 @@
+//! # Email/changes
+//!
 //! JMAP `Email/changes` coroutine (RFC 8621 §4.3): the generic
 //! [`jmap_changes`] with the JMAP-Mail capability set.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email::changes::JmapEmailChangesOptions,
 //! };
 //! use secrecy::SecretString;

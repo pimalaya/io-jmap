@@ -1,3 +1,5 @@
+//! # Email/set
+//!
 //! JMAP `Email/set` coroutine (RFC 8621 §4.7): [`jmap_email_set`] sends
 //! [`JmapEmailSetArgs`] (create/update/destroy) through the generic
 //! [`jmap_set_send`] and decodes per-object [`JmapEmailSetItemError`]
@@ -7,7 +9,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email::set::JmapEmailSetArgs,
 //! };
 //! use secrecy::SecretString;
@@ -44,98 +46,6 @@ use crate::{
     },
     rfc8621::{JMAP_MAIL_CAPABILITY, email::JmapEmail},
 };
-
-/// A single operation in an `Email/set` update patch (RFC 8621 §4.7). Each
-/// variant serialises as a JSON Pointer entry in a flat patch object.
-#[derive(Clone, Debug)]
-pub enum JmapEmailPatchOp {
-    /// Set a keyword: `"keywords/<kw>": true`
-    SetKeyword(String),
-    /// Unset a keyword: `"keywords/<kw>": null`
-    UnsetKeyword(String),
-    /// Replace all keywords atomically: `"keywords": { ... }`
-    ReplaceKeywords(BTreeMap<String, bool>),
-    /// Add email to a mailbox: `"mailboxIds/<id>": true`
-    AddToMailbox(String),
-    /// Remove email from a mailbox: `"mailboxIds/<id>": null`
-    RemoveFromMailbox(String),
-    /// Replace mailbox membership atomically: `"mailboxIds": { ... }`
-    ReplaceMailboxIds(BTreeMap<String, bool>),
-}
-
-/// A set of patch operations applied to a single email in `Email/set`.
-///
-/// Serializes to a flat JSON Merge Patch object (RFC 7396).
-#[derive(Clone, Debug, Default)]
-pub struct JmapEmailPatch(pub Vec<JmapEmailPatchOp>);
-
-impl JmapEmailPatch {
-    /// Appends a [`JmapEmailPatchOp::SetKeyword`] operation.
-    pub fn set_keyword(mut self, keyword: impl Into<String>) -> Self {
-        self.0.push(JmapEmailPatchOp::SetKeyword(keyword.into()));
-        self
-    }
-
-    /// Appends a [`JmapEmailPatchOp::UnsetKeyword`] operation.
-    pub fn unset_keyword(mut self, keyword: impl Into<String>) -> Self {
-        self.0.push(JmapEmailPatchOp::UnsetKeyword(keyword.into()));
-        self
-    }
-
-    /// Appends a [`JmapEmailPatchOp::ReplaceKeywords`] operation.
-    pub fn replace_keywords(mut self, keywords: BTreeMap<String, bool>) -> Self {
-        self.0.push(JmapEmailPatchOp::ReplaceKeywords(keywords));
-        self
-    }
-
-    /// Appends a [`JmapEmailPatchOp::AddToMailbox`] operation.
-    pub fn add_to_mailbox(mut self, id: impl Into<String>) -> Self {
-        self.0.push(JmapEmailPatchOp::AddToMailbox(id.into()));
-        self
-    }
-
-    /// Appends a [`JmapEmailPatchOp::RemoveFromMailbox`] operation.
-    pub fn remove_from_mailbox(mut self, id: impl Into<String>) -> Self {
-        self.0.push(JmapEmailPatchOp::RemoveFromMailbox(id.into()));
-        self
-    }
-
-    /// Appends a [`JmapEmailPatchOp::ReplaceMailboxIds`] operation.
-    pub fn replace_mailbox_ids(mut self, ids: BTreeMap<String, bool>) -> Self {
-        self.0.push(JmapEmailPatchOp::ReplaceMailboxIds(ids));
-        self
-    }
-}
-
-impl Serialize for JmapEmailPatch {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = s.serialize_map(Some(self.0.len()))?;
-        for op in &self.0 {
-            match op {
-                JmapEmailPatchOp::SetKeyword(kw) => {
-                    map.serialize_entry(&format!("keywords/{}", pointer(kw)), &true)?
-                }
-                JmapEmailPatchOp::UnsetKeyword(kw) => {
-                    let path = format!("keywords/{}", pointer(kw));
-                    map.serialize_entry(&path, &Option::<bool>::None)?
-                }
-                JmapEmailPatchOp::ReplaceKeywords(kws) => map.serialize_entry("keywords", kws)?,
-                JmapEmailPatchOp::AddToMailbox(id) => {
-                    map.serialize_entry(&format!("mailboxIds/{}", pointer(id)), &true)?
-                }
-                JmapEmailPatchOp::RemoveFromMailbox(id) => {
-                    let path = format!("mailboxIds/{}", pointer(id));
-                    map.serialize_entry(&path, &Option::<bool>::None)?
-                }
-                JmapEmailPatchOp::ReplaceMailboxIds(ids) => {
-                    map.serialize_entry("mailboxIds", ids)?
-                }
-            }
-        }
-        map.end()
-    }
-}
 
 /// Per-object error returned in `Email/set` responses (RFC 8621 §4.7).
 #[derive(Clone, Debug, Deserialize)]
@@ -290,6 +200,98 @@ impl From<JmapSessionAccountError> for JmapEmailSetError {
 impl From<JmapSetError> for JmapEmailSetError {
     fn from(err: JmapSetError) -> Self {
         Self::Set(err)
+    }
+}
+
+/// A single operation in an `Email/set` update patch (RFC 8621 §4.7). Each
+/// variant serialises as a JSON Pointer entry in a flat patch object.
+#[derive(Clone, Debug)]
+pub enum JmapEmailPatchOp {
+    /// Set a keyword: `"keywords/<kw>": true`
+    SetKeyword(String),
+    /// Unset a keyword: `"keywords/<kw>": null`
+    UnsetKeyword(String),
+    /// Replace all keywords atomically: `"keywords": { ... }`
+    ReplaceKeywords(BTreeMap<String, bool>),
+    /// Add email to a mailbox: `"mailboxIds/<id>": true`
+    AddToMailbox(String),
+    /// Remove email from a mailbox: `"mailboxIds/<id>": null`
+    RemoveFromMailbox(String),
+    /// Replace mailbox membership atomically: `"mailboxIds": { ... }`
+    ReplaceMailboxIds(BTreeMap<String, bool>),
+}
+
+/// A set of patch operations applied to a single email in `Email/set`.
+///
+/// Serializes to a flat JSON Merge Patch object (RFC 7396).
+#[derive(Clone, Debug, Default)]
+pub struct JmapEmailPatch(pub Vec<JmapEmailPatchOp>);
+
+impl JmapEmailPatch {
+    /// Appends a [`JmapEmailPatchOp::SetKeyword`] operation.
+    pub fn set_keyword(mut self, keyword: impl Into<String>) -> Self {
+        self.0.push(JmapEmailPatchOp::SetKeyword(keyword.into()));
+        self
+    }
+
+    /// Appends a [`JmapEmailPatchOp::UnsetKeyword`] operation.
+    pub fn unset_keyword(mut self, keyword: impl Into<String>) -> Self {
+        self.0.push(JmapEmailPatchOp::UnsetKeyword(keyword.into()));
+        self
+    }
+
+    /// Appends a [`JmapEmailPatchOp::ReplaceKeywords`] operation.
+    pub fn replace_keywords(mut self, keywords: BTreeMap<String, bool>) -> Self {
+        self.0.push(JmapEmailPatchOp::ReplaceKeywords(keywords));
+        self
+    }
+
+    /// Appends a [`JmapEmailPatchOp::AddToMailbox`] operation.
+    pub fn add_to_mailbox(mut self, id: impl Into<String>) -> Self {
+        self.0.push(JmapEmailPatchOp::AddToMailbox(id.into()));
+        self
+    }
+
+    /// Appends a [`JmapEmailPatchOp::RemoveFromMailbox`] operation.
+    pub fn remove_from_mailbox(mut self, id: impl Into<String>) -> Self {
+        self.0.push(JmapEmailPatchOp::RemoveFromMailbox(id.into()));
+        self
+    }
+
+    /// Appends a [`JmapEmailPatchOp::ReplaceMailboxIds`] operation.
+    pub fn replace_mailbox_ids(mut self, ids: BTreeMap<String, bool>) -> Self {
+        self.0.push(JmapEmailPatchOp::ReplaceMailboxIds(ids));
+        self
+    }
+}
+
+impl Serialize for JmapEmailPatch {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.0.len()))?;
+        for op in &self.0 {
+            match op {
+                JmapEmailPatchOp::SetKeyword(kw) => {
+                    map.serialize_entry(&format!("keywords/{}", pointer(kw)), &true)?
+                }
+                JmapEmailPatchOp::UnsetKeyword(kw) => {
+                    let path = format!("keywords/{}", pointer(kw));
+                    map.serialize_entry(&path, &Option::<bool>::None)?
+                }
+                JmapEmailPatchOp::ReplaceKeywords(kws) => map.serialize_entry("keywords", kws)?,
+                JmapEmailPatchOp::AddToMailbox(id) => {
+                    map.serialize_entry(&format!("mailboxIds/{}", pointer(id)), &true)?
+                }
+                JmapEmailPatchOp::RemoveFromMailbox(id) => {
+                    let path = format!("mailboxIds/{}", pointer(id));
+                    map.serialize_entry(&path, &Option::<bool>::None)?
+                }
+                JmapEmailPatchOp::ReplaceMailboxIds(ids) => {
+                    map.serialize_entry("mailboxIds", ids)?
+                }
+            }
+        }
+        map.end()
     }
 }
 
@@ -499,68 +501,5 @@ fn strip_nulls(value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(strip_nulls),
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{collections::BTreeMap, string::ToString, vec};
-
-    use serde_json::json;
-
-    use crate::rfc8621::email::{
-        JmapEmail, JmapEmailAddress, JmapEmailBodyPart,
-        set::{JmapEmailPatch, JmapEmailSetArgs},
-    };
-
-    #[test]
-    fn create_omits_unset_properties() {
-        let email = JmapEmail {
-            mailbox_ids: Some(BTreeMap::from([("drafts".to_string(), true)])),
-            subject: Some("Hi".to_string()),
-            from: Some(vec![JmapEmailAddress {
-                name: None,
-                email: "a@example.org".to_string(),
-            }]),
-            text_body: Some(vec![JmapEmailBodyPart {
-                part_id: Some("1".to_string()),
-                r#type: Some("text/plain".to_string()),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-        let mut args = JmapEmailSetArgs::default();
-        args.create("k1", email);
-
-        assert_eq!(
-            serde_json::to_value(args).unwrap(),
-            json!({
-                "create": {"k1": {
-                    "mailboxIds": {"drafts": true},
-                    "subject": "Hi",
-                    "from": [{"email": "a@example.org"}],
-                    "textBody": [{"partId": "1", "type": "text/plain"}],
-                }},
-            })
-        );
-    }
-
-    #[test]
-    fn patch_paths_escape_keywords_and_mailbox_ids() {
-        let patch = JmapEmailPatch::default()
-            .set_keyword("todo/later")
-            .unset_keyword("a~b")
-            .add_to_mailbox("m/1")
-            .remove_from_mailbox("m~2");
-
-        assert_eq!(
-            serde_json::to_value(patch).unwrap(),
-            json!({
-                "keywords/todo~1later": true,
-                "keywords/a~0b": null,
-                "mailboxIds/m~11": true,
-                "mailboxIds/m~02": null,
-            })
-        );
     }
 }

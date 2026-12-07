@@ -1,3 +1,5 @@
+//! # JMAP errors
+//!
 //! JMAP error objects (RFC 8620): the request-level error answering a
 //! request refused whole (§3.6.1), the method-level error returned in a
 //! failed method response (§3.6.2) and the per-object `Foo/set` error
@@ -202,6 +204,18 @@ pub enum JmapMethodError {
     },
 }
 
+impl JmapMethodError {
+    /// The error a method response named `error` reads as when its
+    /// arguments are no error object, the parse failure as description.
+    #[cfg(feature = "client")]
+    pub(crate) fn unreadable(err: serde_json::Error) -> Self {
+        Self::Other {
+            type_name: String::new(),
+            description: Some(err.to_string()),
+        }
+    }
+}
+
 impl fmt::Display for JmapMethodError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -302,19 +316,20 @@ impl fmt::Display for JmapMethodError {
     }
 }
 
-impl JmapMethodError {
-    /// The error a method response named `error` reads as when its
-    /// arguments are no error object, the parse failure as description.
-    #[cfg(feature = "client")]
-    pub(crate) fn unreadable(err: serde_json::Error) -> Self {
-        Self::Other {
-            type_name: String::new(),
-            description: Some(err.to_string()),
-        }
-    }
-}
-
 impl Error for JmapMethodError {}
+
+/// Per-object error returned in `Foo/set` responses (RFC 8620 §5.3).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapSetError {
+    /// The wire error type (`invalidProperties`, `forbidden`, …).
+    pub r#type: String,
+    /// Optional human-readable detail.
+    pub description: Option<String>,
+    /// The properties the error relates to, when applicable.
+    #[serde(default)]
+    pub properties: Vec<String>,
+}
 
 /// Writes one wire error type the way [`JmapMethodError`] displays its
 /// own, followed by its description when the server gave one; the
@@ -346,49 +361,4 @@ pub(crate) fn write_properties(
         write!(f, ": {description}")?;
     }
     Ok(())
-}
-
-/// Per-object error returned in `Foo/set` responses (RFC 8620 §5.3).
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapSetError {
-    /// The wire error type (`invalidProperties`, `forbidden`, …).
-    pub r#type: String,
-    /// Optional human-readable detail.
-    pub description: Option<String>,
-    /// The properties the error relates to, when applicable.
-    #[serde(default)]
-    pub properties: Vec<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use crate::rfc8620::error::JmapMethodError;
-
-    #[test]
-    fn an_unmodelled_type_keeps_what_the_server_said() {
-        let err: JmapMethodError = serde_json::from_value(serde_json::json!({
-            "type": "fromAccountNotFound",
-            "description": "Not a valid accountId",
-        }))
-        .unwrap();
-
-        assert_eq!(
-            err.to_string(),
-            "JMAP fromAccountNotFound: Not a valid accountId"
-        );
-    }
-
-    #[test]
-    fn invalid_arguments_name_the_arguments() {
-        let err: JmapMethodError = serde_json::from_value(serde_json::json!({
-            "type": "invalidArguments",
-            "arguments": ["filter/inMailbox"],
-        }))
-        .unwrap();
-
-        assert_eq!(err.to_string(), "JMAP invalidArguments [filter/inMailbox]");
-    }
 }

@@ -1,3 +1,5 @@
+//! # Mailbox/query
+//!
 //! Batched JMAP `Mailbox/query` + `Mailbox/get` coroutine (RFC 8621 §2.4–2.5):
 //! single HTTP request, server-side `#ids` back-reference resolves the get
 //! against the query results.
@@ -6,7 +8,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::mailbox::query::JmapMailboxQueryOptions,
 //! };
 //! use secrecy::SecretString;
@@ -46,50 +48,6 @@ use crate::{
         mailbox::{JmapMailbox, JmapMailboxProperty, JmapMailboxRole},
     },
 };
-
-/// Sort property for `Mailbox/query` (RFC 8621 §2.4).
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum JmapMailboxSortProperty {
-    /// Sort by mailbox name.
-    Name,
-    /// Sort by the sortOrder position hint.
-    SortOrder,
-    /// Sort by parent mailbox id.
-    ParentId,
-}
-
-/// Sort comparator for `Mailbox/query` (RFC 8620 §5.5).
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapMailboxSortComparator {
-    /// The property to sort by.
-    pub property: JmapMailboxSortProperty,
-    /// Ascending if `None` or `Some(true)`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_ascending: Option<bool>,
-}
-
-/// Filter condition for `Mailbox/query` (RFC 8621 §2.4).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapMailboxFilter {
-    /// Filter by parent mailbox ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<String>,
-    /// Filter by role.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<JmapMailboxRole>,
-    /// Filter by name (substring match).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Whether to include subscribed mailboxes only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Whether to include mailboxes with a role only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub has_any_role: Option<bool>,
-}
 
 /// Failure causes during a batched JMAP `Mailbox/query` + `Mailbox/get` flow.
 #[derive(Debug)]
@@ -163,6 +121,50 @@ impl From<JmapSendError> for JmapMailboxQueryError {
     fn from(err: JmapSendError) -> Self {
         Self::Send(err)
     }
+}
+
+/// Sort property for `Mailbox/query` (RFC 8621 §2.4).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JmapMailboxSortProperty {
+    /// Sort by mailbox name.
+    Name,
+    /// Sort by the sortOrder position hint.
+    SortOrder,
+    /// Sort by parent mailbox id.
+    ParentId,
+}
+
+/// Sort comparator for `Mailbox/query` (RFC 8620 §5.5).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapMailboxSortComparator {
+    /// The property to sort by.
+    pub property: JmapMailboxSortProperty,
+    /// Ascending if `None` or `Some(true)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_ascending: Option<bool>,
+}
+
+/// Filter condition for `Mailbox/query` (RFC 8621 §2.4).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapMailboxFilter {
+    /// Filter by parent mailbox ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Filter by role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<JmapMailboxRole>,
+    /// Filter by name (substring match).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether to include subscribed mailboxes only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Whether to include mailboxes with a role only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_any_role: Option<bool>,
 }
 
 /// Options for [`jmap_mailbox_query`].

@@ -1,3 +1,5 @@
+//! # Calendar/changes
+//!
 //! JMAP `Calendar/changes` coroutine (draft-ietf-jmap-calendars-27): the
 //! generic [`jmap_changes`] with the JMAP-Calendars capability set.
 //!
@@ -6,7 +8,7 @@
 //! ```rust,no_run
 //! use io_jmap::{
 //!     calendars::calendar::changes::JmapCalendarChangesOptions,
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //! };
 //! use secrecy::SecretString;
 //! use url::Url;

@@ -1,3 +1,5 @@
+//! # Requests and responses
+//!
 //! JMAP request/response plumbing (RFC 8620 §3): the Request and Response
 //! objects, the batch builder generating call ids, and the result reference
 //! used to back-reference an earlier call within a batch.

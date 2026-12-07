@@ -1,3 +1,5 @@
+//! # Threads
+//!
 //! JMAP for Mail: Thread (RFC 8621 §3).
 
 use alloc::{string::String, vec::Vec};

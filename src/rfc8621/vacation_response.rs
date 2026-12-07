@@ -1,3 +1,5 @@
+//! # Vacation response
+//!
 //! JMAP for Mail: VacationResponse (RFC 8621 §8).
 
 use alloc::string::String;

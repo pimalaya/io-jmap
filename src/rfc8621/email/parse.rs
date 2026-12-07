@@ -1,3 +1,5 @@
+//! # Email/parse
+//!
 //! JMAP `Email/parse` coroutine (RFC 8621 §4.11): parses RFC 5322 message blobs
 //! that are not yet stored as Email objects (useful for attached `.eml` files).
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email::parse::JmapEmailParseOptions,
 //! };
 //! use secrecy::SecretString;

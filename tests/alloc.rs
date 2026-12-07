@@ -1,3 +1,5 @@
+//! # Allocation tests
+//!
 //! Counts what decoding a method response allocates.
 //!
 //! Alone in its test binary, the counting allocator being global. The
@@ -25,6 +27,11 @@ use io_jmap::{
 };
 use secrecy::SecretString;
 
+const EMAILS: usize = 1000;
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
@@ -50,11 +57,6 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-const EMAILS: usize = 1000;
 
 /// The body of one `Email/get` response of [`EMAILS`] emails, each with an
 /// id and 20 properties the library does not model.

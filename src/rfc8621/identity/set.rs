@@ -1,3 +1,5 @@
+//! # Identity/set
+//!
 //! JMAP `Identity/set` coroutine (RFC 8621 §6.4): builds a custom set batch
 //! rather than reuse the generic [`jmap_set`], a `created` entry holding
 //! only what the server set (RFC 8620 §5.3), which reads as an identity once
@@ -9,7 +11,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::identity::set::JmapIdentitySetArgs,
 //! };
 //! use secrecy::SecretString;
@@ -48,54 +50,6 @@ use crate::{
         email_submission::JMAP_SUBMISSION_CAPABILITY, identity::JmapIdentity,
     },
 };
-
-/// A partial [`JmapIdentity`] object for `Identity/set` create requests.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapIdentityCreate {
-    /// The display name for the sender.
-    pub name: String,
-    /// The email address for the sender.
-    pub email: String,
-    /// `Reply-To` addresses to set on outgoing email.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<Vec<JmapEmailAddress>>,
-    /// `Bcc` addresses to add to all outgoing email.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bcc: Option<Vec<JmapEmailAddress>>,
-    /// Plaintext signature to append to outgoing email.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_signature: Option<String>,
-    /// HTML signature to append to outgoing email.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub html_signature: Option<String>,
-}
-
-/// Patch object for `Identity/set` update requests.
-///
-/// A `None` field is left unchanged; on a nullable property `Some(None)`
-/// clears it (`null`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapIdentityUpdate {
-    /// The display name for the sender.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// `Reply-To` addresses to set on outgoing email; `Some(None)` clears
-    /// them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<Option<Vec<JmapEmailAddress>>>,
-    /// `Bcc` addresses to add to all outgoing email; `Some(None)` clears
-    /// them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bcc: Option<Option<Vec<JmapEmailAddress>>>,
-    /// Plaintext signature to append to outgoing email.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_signature: Option<String>,
-    /// HTML signature to append to outgoing email.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub html_signature: Option<String>,
-}
 
 /// Per-object error returned in `Identity/set` responses (RFC 8621 §6.4).
 #[derive(Clone, Debug, Deserialize)]
@@ -223,6 +177,54 @@ impl From<JmapMethodError> for JmapIdentitySetError {
     fn from(err: JmapMethodError) -> Self {
         Self::Method(err)
     }
+}
+
+/// A partial [`JmapIdentity`] object for `Identity/set` create requests.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapIdentityCreate {
+    /// The display name for the sender.
+    pub name: String,
+    /// The email address for the sender.
+    pub email: String,
+    /// `Reply-To` addresses to set on outgoing email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<Vec<JmapEmailAddress>>,
+    /// `Bcc` addresses to add to all outgoing email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bcc: Option<Vec<JmapEmailAddress>>,
+    /// Plaintext signature to append to outgoing email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_signature: Option<String>,
+    /// HTML signature to append to outgoing email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_signature: Option<String>,
+}
+
+/// Patch object for `Identity/set` update requests.
+///
+/// A `None` field is left unchanged; on a nullable property `Some(None)`
+/// clears it (`null`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapIdentityUpdate {
+    /// The display name for the sender.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `Reply-To` addresses to set on outgoing email; `Some(None)` clears
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<Option<Vec<JmapEmailAddress>>>,
+    /// `Bcc` addresses to add to all outgoing email; `Some(None)` clears
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bcc: Option<Option<Vec<JmapEmailAddress>>>,
+    /// Plaintext signature to append to outgoing email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_signature: Option<String>,
+    /// HTML signature to append to outgoing email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_signature: Option<String>,
 }
 
 /// Arguments for an `Identity/set` request.
@@ -386,85 +388,4 @@ struct IdentitySetResponse {
     not_updated: Option<BTreeMap<String, JmapIdentitySetItemError>>,
     #[serde(default)]
     not_destroyed: Option<BTreeMap<String, JmapIdentitySetItemError>>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{collections::BTreeMap, string::ToString, vec};
-
-    use io_http::coroutine::{Http, HttpOutput};
-    use serde_json::{from_value, json};
-
-    use crate::{rfc8621::identity::set::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    fn make_session() -> JmapSession {
-        serde_json::from_value(json!({
-            "username": "", "accounts": {},
-            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-            "capabilities": {}, "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "", "uploadUrl": "", "eventSourceUrl": "", "state": ""
-        }))
-        .unwrap()
-    }
-
-    async fn set() -> Result<JmapIdentitySetOutput, JmapIdentitySetError> {
-        let create = JmapIdentityCreate {
-            name: "Alice".into(),
-            email: "alice@example.org".into(),
-            ..Default::default()
-        };
-        let args = JmapIdentitySetArgs {
-            create: BTreeMap::from([("c1".into(), create)]),
-            ..Default::default()
-        };
-
-        let session = make_session();
-        let auth = SecretString::from("Bearer test");
-        jmap_identity_set(IO, &session, &auth, args).await
-    }
-
-    fn run(reply: HttpOutput<'static>) -> Result<JmapIdentitySetOutput, JmapIdentitySetError> {
-        script(set(), vec![reply]).output
-    }
-
-    /// What Fastmail answers a create (RFC 8620 §5.3): the id and what it
-    /// set, `mayDelete`, the rest being the client's.
-    #[test]
-    fn a_created_identity_reads_from_its_create_and_the_answer() {
-        let body = br#"{"methodResponses":[["Identity/set",{"accountId":"a1","newState":"s2","created":{"c1":{"id":"I1","mayDelete":true}},"updated":{"I0":null}},"c0"]],"sessionState":"s2"}"#;
-
-        let out = run(ok(body)).unwrap();
-        let identity = &out.created["c1"];
-        assert_eq!(identity.id, "I1");
-        assert_eq!(identity.name, "Alice");
-        assert_eq!(identity.email, "alice@example.org");
-        assert!(identity.may_delete);
-        assert!(out.updated.contains_key("I0"));
-    }
-
-    #[test]
-    fn a_refusal_reads_as_its_type_and_description() {
-        let refused: JmapIdentitySetItemError =
-            from_value(json!({ "type": "singleton", "description": "d" })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapIdentitySetItemError::Singleton { .. }
-        ));
-        assert_eq!(refused.to_string(), "JMAP singleton: d");
-    }
-
-    #[test]
-    fn an_unmodelled_error_keeps_its_type_and_description() {
-        let refused: JmapIdentitySetItemError =
-            from_value(json!({ "type": "forbiddenFrom", "description": "d" })).unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapIdentitySetItemError::Other { type_name, .. } if type_name == "forbiddenFrom"
-        ));
-        assert_eq!(refused.to_string(), "JMAP forbiddenFrom: d");
-    }
 }

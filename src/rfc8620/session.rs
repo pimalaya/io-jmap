@@ -1,3 +1,5 @@
+//! # Session
+//!
 //! JMAP session object (RFC 8620 §2): the account map and capability set
 //! returned by the well-known session URL.
 
@@ -14,6 +16,21 @@ use serde_json::Value;
 use url::{ParseError, Url};
 
 use crate::rfc8620::{JMAP_CORE_CAPABILITY, JmapCoreCapability};
+
+/// The session names no primary account for a capability (RFC 8620 §2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JmapSessionAccountError(
+    /// The capability URN.
+    pub String,
+);
+
+impl fmt::Display for JmapSessionAccountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no primary account for the capability {}", self.0)
+    }
+}
+
+impl Error for JmapSessionAccountError {}
 
 /// The JMAP session object returned by the well-known URL (RFC 8620 §2).
 ///
@@ -41,22 +58,6 @@ pub struct JmapSession {
     pub event_source_url: String,
     /// The opaque server state; changes when the session object changes.
     pub state: String,
-}
-
-impl fmt::Debug for JmapSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JmapSession")
-            .field("username", &self.username)
-            .field("accounts", &self.accounts)
-            .field("primary_accounts", &self.primary_accounts)
-            .field("capabilities", &self.capabilities)
-            .field("api_url", &HttpUrlLog(self.api_url.as_str()))
-            .field("download_url", &HttpUrlLog(&self.download_url))
-            .field("upload_url", &HttpUrlLog(&self.upload_url))
-            .field("event_source_url", &HttpUrlLog(&self.event_source_url))
-            .field("state", &self.state)
-            .finish()
-    }
 }
 
 impl JmapSession {
@@ -112,20 +113,21 @@ impl JmapSession {
     }
 }
 
-/// The session names no primary account for a capability (RFC 8620 §2).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JmapSessionAccountError(
-    /// The capability URN.
-    pub String,
-);
-
-impl fmt::Display for JmapSessionAccountError {
+impl fmt::Debug for JmapSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "no primary account for the capability {}", self.0)
+        f.debug_struct("JmapSession")
+            .field("username", &self.username)
+            .field("accounts", &self.accounts)
+            .field("primary_accounts", &self.primary_accounts)
+            .field("capabilities", &self.capabilities)
+            .field("api_url", &HttpUrlLog(self.api_url.as_str()))
+            .field("download_url", &HttpUrlLog(&self.download_url))
+            .field("upload_url", &HttpUrlLog(&self.upload_url))
+            .field("event_source_url", &HttpUrlLog(&self.event_source_url))
+            .field("state", &self.state)
+            .finish()
     }
 }
-
-impl Error for JmapSessionAccountError {}
 
 /// One RFC 6570 template variable as a URL component: everything outside
 /// the RFC 3986 unreserved set percent-encoded, an id being opaque and
@@ -157,102 +159,4 @@ pub struct JmapAccountInfo {
     pub is_read_only: bool,
     /// Account-level capability objects, keyed by capability URN.
     pub account_capabilities: BTreeMap<String, Value>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::format;
-
-    use serde_json::json;
-
-    use super::*;
-
-    fn session(capabilities: Value) -> JmapSession {
-        serde_json::from_value(json!({
-            "username": "",
-            "accounts": {},
-            "primaryAccounts": {},
-            "capabilities": capabilities,
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "https://api.example.com/d/{accountId}/{blobId}/{name}?accept={type}",
-            "uploadUrl": "https://api.example.com/u/{accountId}/",
-            "eventSourceUrl": "",
-            "state": "s1",
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn account_for_wants_a_named_non_empty_account() {
-        let mut session = session(json!({}));
-        let missing = JmapSessionAccountError("mail".into());
-        assert_eq!(session.account_for("mail"), Err(missing.clone()));
-
-        session.primary_accounts.insert("mail".into(), "".into());
-        assert_eq!(session.account_for("mail"), Err(missing));
-
-        session.primary_accounts.insert("mail".into(), "a1".into());
-        assert_eq!(session.account_for("mail"), Ok("a1"));
-    }
-
-    #[test]
-    fn core_limits_read_from_the_capability() {
-        let session = session(json!({
-            "urn:ietf:params:jmap:core": {
-                "maxSizeUpload": 50000000,
-                "maxObjectsInGet": 1000,
-                "collationAlgorithms": ["i;ascii-casemap"],
-            },
-        }));
-
-        let core = session.core_capability();
-
-        assert_eq!(core.max_size_upload, Some(50_000_000));
-        assert_eq!(core.max_objects_in_get, Some(1000));
-        assert_eq!(core.max_objects_in_set, None);
-        assert_eq!(core.collation_algorithms, ["i;ascii-casemap"]);
-    }
-
-    #[test]
-    fn no_core_capability_reads_as_no_limit() {
-        let core = session(json!({})).core_capability();
-
-        assert_eq!(core.max_objects_in_get, None);
-        assert!(core.collation_algorithms.is_empty());
-    }
-
-    #[test]
-    fn templates_leave_no_variable_and_encode_ids() {
-        let session = session(json!({}));
-
-        let upload = session.resolve_upload_url("u42").unwrap();
-        let download = session
-            .resolve_download_url("u42", "a/b c", "message.eml", "message/rfc822")
-            .unwrap();
-
-        assert_eq!(upload.as_str(), "https://api.example.com/u/u42/");
-        assert_eq!(
-            download.as_str(),
-            "https://api.example.com/d/u42/a%2Fb%20c/message.eml?accept=message%2Frfc822"
-        );
-    }
-
-    /// The URLs a server hands out may carry a token in their userinfo or
-    /// query, which the debug output of a session leaves out.
-    #[test]
-    fn debug_keeps_no_url_secret() {
-        let secret = "https://alice:hunter2@api.example.com/jmap/?token=s3cr3t";
-        let mut session = session(json!({}));
-        session.api_url = secret.parse().unwrap();
-        session.download_url = secret.into();
-        session.upload_url = secret.into();
-        session.event_source_url = secret.into();
-
-        let debug = format!("{session:?}");
-
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        let shown = "https://[REDACTED]@api.example.com/jmap/?token=[REDACTED]";
-        assert!(debug.contains(shown), "{debug}");
-    }
 }

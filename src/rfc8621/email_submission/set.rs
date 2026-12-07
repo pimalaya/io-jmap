@@ -1,3 +1,5 @@
+//! # EmailSubmission/set
+//!
 //! JMAP `EmailSubmission/set` coroutine (RFC 8621 §7.5): submits emails for
 //! sending. JMAP equivalent of SMTP message submission.
 //!
@@ -7,7 +9,7 @@
 //! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email_submission::set::JmapEmailSubmissionCreate,
 //! };
 //! use secrecy::SecretString;
@@ -60,47 +62,6 @@ use crate::{
         },
     },
 };
-
-/// A single email submission to create via `EmailSubmission/set`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmailSubmissionCreate {
-    /// The identity to send as.
-    pub identity_id: String,
-    /// The ID of the email to send.
-    pub email_id: String,
-    /// SMTP envelope override (uses email headers if omitted).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub envelope: Option<JmapEnvelope>,
-}
-
-/// Arguments for an `EmailSubmission/set` request (RFC 8621 §7.5).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmailSubmissionSetArgs {
-    /// Submissions to create (client ID → submission).
-    pub create: BTreeMap<String, JmapEmailSubmissionCreate>,
-    /// `Email/set` patches the server applies once a submission is
-    /// created, keyed by submission id or by `#` and its client ID.
-    ///
-    /// The usual one moves the sent email from the drafts mailbox to the
-    /// sent one and unsets its `$draft` keyword.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_success_update_email: Option<BTreeMap<String, JmapEmailPatch>>,
-    /// Emails the server destroys once their submission is created, by
-    /// submission id or by `#` and its client ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_success_destroy_email: Option<Vec<String>>,
-}
-
-impl From<BTreeMap<String, JmapEmailSubmissionCreate>> for JmapEmailSubmissionSetArgs {
-    fn from(create: BTreeMap<String, JmapEmailSubmissionCreate>) -> Self {
-        Self {
-            create,
-            ..Default::default()
-        }
-    }
-}
 
 /// Failure causes during a JMAP `EmailSubmission/set` flow.
 #[derive(Debug)]
@@ -166,6 +127,47 @@ impl From<JmapSendError> for JmapEmailSubmissionSetError {
 impl From<JmapMethodError> for JmapEmailSubmissionSetError {
     fn from(err: JmapMethodError) -> Self {
         Self::Method(err)
+    }
+}
+
+/// A single email submission to create via `EmailSubmission/set`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailSubmissionCreate {
+    /// The identity to send as.
+    pub identity_id: String,
+    /// The ID of the email to send.
+    pub email_id: String,
+    /// SMTP envelope override (uses email headers if omitted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<JmapEnvelope>,
+}
+
+/// Arguments for an `EmailSubmission/set` request (RFC 8621 §7.5).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailSubmissionSetArgs {
+    /// Submissions to create (client ID → submission).
+    pub create: BTreeMap<String, JmapEmailSubmissionCreate>,
+    /// `Email/set` patches the server applies once a submission is
+    /// created, keyed by submission id or by `#` and its client ID.
+    ///
+    /// The usual one moves the sent email from the drafts mailbox to the
+    /// sent one and unsets its `$draft` keyword.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_success_update_email: Option<BTreeMap<String, JmapEmailPatch>>,
+    /// Emails the server destroys once their submission is created, by
+    /// submission id or by `#` and its client ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_success_destroy_email: Option<Vec<String>>,
+}
+
+impl From<BTreeMap<String, JmapEmailSubmissionCreate>> for JmapEmailSubmissionSetArgs {
+    fn from(create: BTreeMap<String, JmapEmailSubmissionCreate>) -> Self {
+        Self {
+            create,
+            ..Default::default()
+        }
     }
 }
 
@@ -261,7 +263,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::*;
+    use crate::rfc8621::email_submission::set::*;
 
     #[test]
     fn on_success_update_email_patches_the_created_submission() {

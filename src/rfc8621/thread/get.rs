@@ -1,10 +1,12 @@
+//! # Thread/get
+//!
 //! JMAP `Thread/get` coroutine (RFC 8621 §3.3): the generic [`jmap_get`]
 //! with the JMAP-Mail capability set.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, JmapClientStd};
+//! use io_jmap::client::{JmapClient, std::JmapClientStd};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!

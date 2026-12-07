@@ -1,3 +1,5 @@
+//! # Foo/changes
+//!
 //! Generic JMAP `Foo/changes` coroutine (RFC 8620 §5.2): [`jmap_changes`]
 //! sends a `since_state` cursor and decodes the changed-id lists.
 //!
@@ -187,85 +189,4 @@ struct ChangesResponse {
     created: Vec<String>,
     updated: Vec<String>,
     destroyed: Vec<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_http::coroutine::{Http, HttpOutput};
-
-    use crate::{rfc8620::changes::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    fn run(reply: HttpOutput<'static>) -> Result<JmapChangesOutput, JmapChangesError> {
-        let auth = SecretString::from("Bearer test");
-        let url = "https://api.example.com/jmap/".parse().unwrap();
-        let changes = jmap_changes(
-            IO,
-            "a1".to_string(),
-            &auth,
-            &url,
-            "Email/changes",
-            vec!["urn:ietf:params:jmap:mail".to_string()],
-            "s1",
-            JmapChangesOptions::default(),
-        );
-
-        script(changes, vec![reply]).output
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let body = br#"{
-            "methodResponses": [["Email/changes", {"newState":"s2","hasMoreChanges":false,"created":["e1"],"updated":[],"destroyed":["e2"]}, "c0"]],
-            "sessionState": "s2"
-        }"#;
-        let reply = ok(body);
-        let out = run(reply).unwrap();
-        assert_eq!(out.new_state, "s2");
-        assert_eq!(out.created, vec!["e1".to_string()]);
-        assert_eq!(out.destroyed, vec!["e2".to_string()]);
-    }
-
-    #[test]
-    fn method_error_returns_method_error() {
-        let body = br#"{
-            "methodResponses": [["error", {"type":"cannotCalculateChanges"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapChangesError::Method(_)));
-    }
-
-    #[test]
-    fn missing_response_returns_missing_response() {
-        let reply = ok(br#"{"methodResponses":[], "sessionState":"s"}"#);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapChangesError::MissingResponse));
-    }
-
-    #[test]
-    fn parse_error_returns_parse_response() {
-        let body = br#"{
-            "methodResponses": [["Email/changes", {"newState":42}, "c0"]],
-            "sessionState": "s"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapChangesError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn has_more_changes_flag_propagates() {
-        let body = br#"{
-            "methodResponses": [["Email/changes", {"newState":"s2","hasMoreChanges":true,"created":[],"updated":[],"destroyed":[]}, "c0"]],
-            "sessionState": "s2"
-        }"#;
-        let reply = ok(body);
-        let out = run(reply).unwrap();
-        assert!(out.has_more_changes);
-    }
 }

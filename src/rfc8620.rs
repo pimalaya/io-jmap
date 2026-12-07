@@ -1,3 +1,5 @@
+//! # RFC 8620
+//!
 //! RFC 8620: The JSON Meta Application Protocol (JMAP).
 
 use alloc::{string::String, vec::Vec};

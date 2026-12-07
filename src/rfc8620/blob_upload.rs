@@ -1,3 +1,5 @@
+//! # Blob upload
+//!
 //! JMAP blob upload coroutine (RFC 8620 §6.1): [`jmap_blob_upload`] POSTs
 //! raw bytes to the session's upload URL and parses the blob id the server
 //! answers.
@@ -8,7 +10,7 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, JmapClientStd};
+//! use io_jmap::client::{JmapClient, std::JmapClientStd};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
@@ -168,121 +170,4 @@ pub async fn jmap_blob_upload<V: Yields<HttpSend>>(
         blob_type: response.r#type,
         size: response.size,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec, vec::Vec};
-
-    use io_http::coroutine::{Http, HttpOutput};
-
-    use crate::{rfc8620::blob_upload::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    fn make_url() -> Url {
-        "https://api.example.com/jmap/upload/a1/".parse().unwrap()
-    }
-
-    fn upload(
-        url: &Url,
-        content_type: &str,
-        replies: Vec<HttpOutput<'static>>,
-    ) -> Run<Result<JmapBlobUploadOutput, JmapBlobUploadError>> {
-        let auth = SecretString::from("Bearer test");
-        let upload = jmap_blob_upload(IO, &auth, url, content_type, b"hi".to_vec());
-        script(upload, replies)
-    }
-
-    fn run(reply: HttpOutput<'static>) -> Result<JmapBlobUploadOutput, JmapBlobUploadError> {
-        upload(&make_url(), "text/plain", vec![reply]).output
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let body = br#"{"accountId":"a1","blobId":"b1","type":"text/plain","size":2}"#;
-        let out = run(ok(body)).unwrap();
-        assert_eq!(out.blob_id, "b1");
-        assert_eq!(out.blob_type, "text/plain");
-        assert_eq!(out.size, 2);
-    }
-
-    #[test]
-    fn http_error_returns_status() {
-        let err = run(send(413, b"")).unwrap_err();
-        assert!(matches!(err, JmapBlobUploadError::HttpStatus(413)));
-    }
-
-    #[test]
-    fn redirect_yields_redirect() {
-        let location = "https://upload.example.com/jmap/upload/a1/";
-        let err = run(send_with(307, &[("Location", location)])).unwrap_err();
-
-        match err {
-            JmapBlobUploadError::UnexpectedRedirect(url) => {
-                assert_eq!(url.host_str(), Some("upload.example.com"));
-            }
-            err => panic!("expected UnexpectedRedirect, got {err:?}"),
-        }
-    }
-
-    #[test]
-    fn redirect_error_keeps_no_userinfo_nor_query() {
-        let location = "https://alice:hunter2@upload.example.com/a1/?token=s3cr3t";
-        let err = run(send_with(307, &[("Location", location)])).unwrap_err();
-        let message = err.to_string();
-
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("s3cr3t"), "{message}");
-
-        let debug = alloc::format!("{err:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(
-            matches!(&err, JmapBlobUploadError::UnexpectedRedirect(url) if url.as_str() == location),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn invalid_json_returns_parse_error() {
-        let err = run(ok(b"{nope")).unwrap_err();
-        assert!(matches!(err, JmapBlobUploadError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn request_uses_post_method() {
-        let body = br#"{"accountId":"a1","blobId":"b1","type":"text/plain","size":2}"#;
-        let run = upload(&make_url(), "text/plain", vec![ok(body)]);
-        assert!(run.wire().starts_with("POST "));
-    }
-
-    #[test]
-    fn request_host_keeps_the_port() {
-        let url = "https://api.example.com:8443/jmap/upload/a1/"
-            .parse()
-            .unwrap();
-        let body = br#"{"accountId":"a1","blobId":"b1","type":"text/plain","size":2}"#;
-        let run = upload(&url, "text/plain", vec![ok(body)]);
-        let req = run.wire().to_ascii_lowercase();
-        assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
-    }
-
-    #[test]
-    fn content_type_with_cr_lf_or_nul_returns_error() {
-        for content_type in [
-            "text/plain\r\nX-Injected: 1",
-            "text/\rplain",
-            "text/\nplain",
-            "text/\0plain",
-        ] {
-            let run = upload(&make_url(), content_type, vec![]);
-            assert!(
-                matches!(run.output, Err(JmapBlobUploadError::InvalidContentType)),
-                "{content_type:?}: {:?}",
-                run.output
-            );
-            assert!(run.asked.is_empty());
-        }
-    }
 }

@@ -1,3 +1,5 @@
+//! # Email/get
+//!
 //! JMAP `Email/get` coroutine (RFC 8621 §4.5): the generic [`jmap_get_send`]
 //! with the `Email/get`-specific args shape (property selection, body-value
 //! fetch toggles) and a typed [`JmapEmail`] decoder.
@@ -6,7 +8,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::email::get::JmapEmailGetOptions,
 //! };
 //! use secrecy::SecretString;

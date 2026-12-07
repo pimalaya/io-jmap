@@ -1,10 +1,11 @@
-//! A scripted host for tests, of the shape every HTTP crate of the family
-//! shares: each HTTP request the coroutine asks is answered with the next
-//! canned reply, of the same kind, and kept for the test to look at.
+//! # Scripted host
+//!
+//! Runs a coroutine with no socket: each HTTP request it asks is answered with
+//! the next canned reply, of the same kind, and kept for the test to look at.
+
+#![allow(dead_code)]
 
 use core::{future::Future, pin::pin};
-
-use alloc::{format, string::String, vec::Vec};
 
 use io_free::{
     buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
@@ -21,8 +22,11 @@ use io_http::{
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
 
+/// The handle every connection of [`layered`] gets.
+const HANDLE: Handle = Handle(0);
+
 /// What a scripted run gave.
-pub(crate) struct Run<T> {
+pub struct Run<T> {
     /// The output of the coroutine.
     pub output: T,
     /// The requests the coroutine asked, in order.
@@ -67,7 +71,7 @@ impl<T> Run<T> {
 /// what the coroutine proposed, as io-http's layer answers it, the reply
 /// left for the next request: a test scripts a host's decision with a
 /// `RedirectDecide` reply only when it decides otherwise.
-pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
+pub fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
     let mut replies = replies.into_iter().peekable();
@@ -111,33 +115,33 @@ pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>)
 }
 
 /// A reply to `HttpSend`: a response of `status` carrying `body`.
-pub(crate) fn send(status: u16, body: &[u8]) -> HttpOutput<'static> {
+pub fn send(status: u16, body: &[u8]) -> HttpOutput<'static> {
     HttpOutput::Send(Ok(response(status, &[], body)))
 }
 
 /// A reply to `HttpSend`: a 200 carrying `body`.
-pub(crate) fn ok(body: &[u8]) -> HttpOutput<'static> {
+pub fn ok(body: &[u8]) -> HttpOutput<'static> {
     send(200, body)
 }
 
 /// A reply to `HttpSend`: a response of `status` carrying `headers` and no
 /// body.
-pub(crate) fn send_with(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
+pub fn send_with(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
     HttpOutput::Send(Ok(response(status, headers, b"")))
 }
 
 /// A reply to `HttpSend`: the host failed it.
-pub(crate) fn fail(err: HttpSendError) -> HttpOutput<'static> {
+pub fn fail(err: HttpSendError) -> HttpOutput<'static> {
     HttpOutput::Send(Err(err))
 }
 
 /// A reply to `HttpRedirectDecide`: the host decided `decision`.
-pub(crate) fn decide(decision: HttpRedirectDecision) -> HttpOutput<'static> {
+pub fn decide(decision: HttpRedirectDecision) -> HttpOutput<'static> {
     HttpOutput::RedirectDecide(decision)
 }
 
 /// A response of `status` carrying `headers` and `body`.
-pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+pub fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
     HttpResponse {
         status: HttpStatusCode(status),
         version: "HTTP/1.1".into(),
@@ -150,7 +154,7 @@ pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Ht
 }
 
 /// The wire bytes of `request`, as HTTP/1.1 writes them.
-pub(crate) fn wire(request: &HttpRequest) -> String {
+pub fn wire(request: &HttpRequest) -> String {
     let bytes = request.to_http_11_vec().expect("serialisable request");
     String::from_utf8(bytes).expect("UTF-8 request")
 }
@@ -178,7 +182,7 @@ fn kind(reply: Option<&HttpOutput<'static>>) -> &'static str {
 
 /// A reply to `HttpStreamOpen`: stream 0, its head of `status` with
 /// `headers`.
-pub(crate) fn open(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
+pub fn open(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
     let head = HttpStreamHead {
         stream: HttpStream(0),
         response: response(status, headers, b""),
@@ -189,12 +193,12 @@ pub(crate) fn open(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static>
 
 /// A reply to `HttpStreamRead`: the next piece of the body, `None` once it
 /// ended.
-pub(crate) fn piece(bytes: Option<&[u8]>) -> HttpOutput<'static> {
+pub fn piece(bytes: Option<&[u8]>) -> HttpOutput<'static> {
     HttpOutput::StreamRead(Ok(bytes.map(<[u8]>::to_vec)))
 }
 
 /// A reply to `HttpStreamClose`.
-pub(crate) fn close() -> HttpOutput<'static> {
+pub fn close() -> HttpOutput<'static> {
     HttpOutput::StreamClose(Ok(()))
 }
 
@@ -204,7 +208,7 @@ pub(crate) fn close() -> HttpOutput<'static> {
 ///
 /// Every connection gets the same handle, and the layer probes no idle
 /// connection, so the reads go to whichever exchange asks next.
-pub(crate) fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>) {
+pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>) {
     let inner = pin!(coroutine);
     let mut layer = HttpLayer::default();
     layer.probe = false;
@@ -254,11 +258,14 @@ pub(crate) fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, V
     (output, written)
 }
 
-/// The handle every connection of [`layered`] gets.
-const HANDLE: Handle = Handle(0);
+/// Runs `coroutine` answering its one request with `reply`; gives the
+/// output.
+pub fn run<F: Future>(coroutine: F, reply: HttpOutput<'static>) -> F::Output {
+    script(coroutine, vec![reply]).output
+}
 
 /// The request `coroutine` sends first, the coroutine dropped there.
-pub(crate) fn request<F: Future>(coroutine: F) -> HttpRequest {
+pub fn request<F: Future>(coroutine: F) -> HttpRequest {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 
@@ -270,4 +277,9 @@ pub(crate) fn request<F: Future>(coroutine: F) -> HttpRequest {
         PumpState::Yielded { request, .. } => panic!("expected a request, got {}", name(&request)),
         PumpState::Complete(_) => panic!("expected a request, got the output"),
     }
+}
+
+/// The JSON body of `request`.
+pub fn body(request: &HttpRequest) -> serde_json::Value {
+    serde_json::from_slice(&request.body).expect("JSON request body")
 }

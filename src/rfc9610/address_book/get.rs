@@ -1,3 +1,5 @@
+//! # AddressBook/get
+//!
 //! JMAP `AddressBook/get` coroutine (RFC 9610 §2.1): wraps the generic
 //! [`jmap_get`] with the JMAP-Contacts capability set.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc9610::address_book::get::JmapAddressBookGetOptions,
 //! };
 //! use secrecy::SecretString;
@@ -39,29 +41,6 @@ use crate::{
     },
     rfc9610::{JMAP_CONTACTS_CAPABILITY, address_book::JmapAddressBook},
 };
-
-/// [`JmapAddressBook`] properties requestable in `AddressBook/get`
-/// (RFC 9610 §2).
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum JmapAddressBookProperty {
-    /// The `id` property.
-    Id,
-    /// The `name` property.
-    Name,
-    /// The `description` property.
-    Description,
-    /// The `sortOrder` property.
-    SortOrder,
-    /// The `isDefault` property.
-    IsDefault,
-    /// The `isSubscribed` property.
-    IsSubscribed,
-    /// The `shareWith` property.
-    ShareWith,
-    /// The `myRights` property.
-    MyRights,
-}
 
 /// Failure causes during a JMAP `AddressBook/get` flow.
 #[derive(Debug)]
@@ -100,6 +79,29 @@ impl From<JmapGetError> for JmapAddressBookGetError {
     fn from(err: JmapGetError) -> Self {
         Self::Get(err)
     }
+}
+
+/// [`JmapAddressBook`] properties requestable in `AddressBook/get`
+/// (RFC 9610 §2).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JmapAddressBookProperty {
+    /// The `id` property.
+    Id,
+    /// The `name` property.
+    Name,
+    /// The `description` property.
+    Description,
+    /// The `sortOrder` property.
+    SortOrder,
+    /// The `isDefault` property.
+    IsDefault,
+    /// The `isSubscribed` property.
+    IsSubscribed,
+    /// The `shareWith` property.
+    ShareWith,
+    /// The `myRights` property.
+    MyRights,
 }
 
 /// Options for [`jmap_address_book_get`].

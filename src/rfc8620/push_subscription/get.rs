@@ -1,3 +1,5 @@
+//! # PushSubscription/get
+//!
 //! JMAP `PushSubscription/get` coroutine (RFC 8620 §7.2.1): sends its own
 //! get call rather than the generic [`jmap_get`], the method taking no
 //! `accountId` and returning no `state`.
@@ -8,7 +10,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8620::push_subscription::get::JmapPushSubscriptionGetOptions,
 //! };
 //! use secrecy::SecretString;
@@ -164,118 +166,4 @@ struct PushSubscriptionGetResponse {
     list: Vec<JmapPushSubscription>,
     #[serde(default)]
     not_found: Vec<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec;
-
-    use io_http::coroutine::{Http, HttpOutput};
-
-    use crate::{rfc8620::push_subscription::get::*, script::*};
-
-    const IO: Io<Http> = Io::new();
-
-    fn make_session() -> JmapSession {
-        serde_json::from_str(
-            r#"{
-                "username": "",
-                "accounts": {},
-                "primaryAccounts": {},
-                "capabilities": {},
-                "apiUrl": "https://api.example.com/jmap/",
-                "downloadUrl": "",
-                "uploadUrl": "",
-                "eventSourceUrl": "",
-                "state": ""
-            }"#,
-        )
-        .unwrap()
-    }
-
-    async fn get() -> Result<JmapPushSubscriptionGetOutput, JmapPushSubscriptionGetError> {
-        let session = make_session();
-        let auth = SecretString::from("Bearer test");
-        let opts = JmapPushSubscriptionGetOptions::default();
-        jmap_push_subscription_get(IO, &session, &auth, opts).await
-    }
-
-    fn run(
-        reply: HttpOutput<'static>,
-    ) -> Result<JmapPushSubscriptionGetOutput, JmapPushSubscriptionGetError> {
-        script(get(), vec![reply]).output
-    }
-
-    #[test]
-    fn request_omits_account_id() {
-        let request = request(get());
-        assert!(!wire(&request).contains("accountId"));
-    }
-    #[test]
-    fn success_returns_ok_without_state() {
-        let body = br#"{
-            "methodResponses": [["PushSubscription/get", {
-                "list": [{
-                    "id": "P1",
-                    "deviceClientId": "a889-ffea-910",
-                    "verificationCode": "b210ef734fe5f439c1ca386421359f7b",
-                    "expires": "2018-07-31T00:13:21Z",
-                    "types": ["Email"]
-                }],
-                "notFound": []
-            }, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = ok(body);
-        let out = run(reply).unwrap();
-        assert_eq!(out.subscriptions.len(), 1);
-        assert_eq!(out.subscriptions[0].id, "P1");
-        assert_eq!(
-            out.subscriptions[0].device_client_id.as_deref(),
-            Some("a889-ffea-910")
-        );
-        assert!(out.not_found.is_empty());
-    }
-
-    #[test]
-    fn method_error_returns_method_error() {
-        let body = br#"{
-            "methodResponses": [["error", {"type":"forbidden"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapPushSubscriptionGetError::Method(_)));
-    }
-
-    #[test]
-    fn missing_response_returns_missing_response() {
-        let reply = ok(br#"{"methodResponses":[], "sessionState":"s1"}"#);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(err, JmapPushSubscriptionGetError::MissingResponse));
-    }
-
-    #[test]
-    fn parse_error_returns_parse_response() {
-        let body = br#"{
-            "methodResponses": [["PushSubscription/get", {"list":"nope"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = ok(body);
-        let err = run(reply).unwrap_err();
-        assert!(matches!(
-            err,
-            JmapPushSubscriptionGetError::ParseResponse(_)
-        ));
-    }
-
-    #[test]
-    fn http_error_surfaces_as_send_error() {
-        let reply = send(401, b"");
-        let err = run(reply).unwrap_err();
-        assert!(matches!(
-            err,
-            JmapPushSubscriptionGetError::Send(JmapSendError::HttpStatus(401))
-        ));
-    }
 }

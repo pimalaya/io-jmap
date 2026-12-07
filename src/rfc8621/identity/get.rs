@@ -1,3 +1,5 @@
+//! # Identity/get
+//!
 //! JMAP `Identity/get` coroutine (RFC 8621 §6.3): the generic [`jmap_get`]
 //! with the Submission capability.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::identity::get::JmapIdentityGetOptions,
 //! };
 //! use secrecy::SecretString;

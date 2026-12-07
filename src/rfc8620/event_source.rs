@@ -1,3 +1,5 @@
+//! # Event Source
+//!
 //! JMAP Event Source push channel (RFC 8620 §7.3 & §7.1).
 //!
 //! A streaming GET against [`JmapSession::event_source_url`][url] yields
@@ -19,6 +21,39 @@ pub mod subscribe;
 
 /// Wire value of the `@type` property of a StateChange object.
 const DEFAULT_TYPE_TAG: &str = "StateChange";
+
+/// Failure causes from [`JmapStateChange::parse`].
+#[derive(Debug)]
+pub enum JmapStateChangeParseError {
+    /// The payload is not valid JSON.
+    InvalidJson(serde_json::Error),
+    /// The payload's `@type` tag is not `StateChange`.
+    UnexpectedType(String),
+}
+
+impl fmt::Display for JmapStateChangeParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJson(..) => f.write_str("Invalid StateChange JSON"),
+            Self::UnexpectedType(value) => write!(f, "Expected @type StateChange, got {value}"),
+        }
+    }
+}
+
+impl Error for JmapStateChangeParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidJson(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for JmapStateChangeParseError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::InvalidJson(err)
+    }
+}
 
 fn default_type_tag() -> String {
     DEFAULT_TYPE_TAG.to_string()
@@ -60,39 +95,6 @@ impl JmapStateChange {
     }
 }
 
-/// Failure causes from [`JmapStateChange::parse`].
-#[derive(Debug)]
-pub enum JmapStateChangeParseError {
-    /// The payload is not valid JSON.
-    InvalidJson(serde_json::Error),
-    /// The payload's `@type` tag is not `StateChange`.
-    UnexpectedType(String),
-}
-
-impl fmt::Display for JmapStateChangeParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidJson(..) => f.write_str("Invalid StateChange JSON"),
-            Self::UnexpectedType(value) => write!(f, "Expected @type StateChange, got {value}"),
-        }
-    }
-}
-
-impl Error for JmapStateChangeParseError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::InvalidJson(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<serde_json::Error> for JmapStateChangeParseError {
-    fn from(err: serde_json::Error) -> Self {
-        Self::InvalidJson(err)
-    }
-}
-
 /// JMAP EventSource `closeafter` query value (RFC 8620 §7.3): when the server
 /// closes the streaming response.
 #[derive(Clone, Copy, Debug)]
@@ -116,67 +118,5 @@ impl JmapCloseAfter {
             Self::No => "no",
             Self::State => "state",
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::rfc8620::event_source::*;
-
-    #[test]
-    fn parses_minimal_state_change() {
-        let json = r#"{"@type":"StateChange","changed":{"u1":{"Email":"s1"}}}"#;
-        let change = JmapStateChange::parse(json).unwrap();
-        assert_eq!(change.r#type, "StateChange");
-        assert_eq!(change.changed.len(), 1);
-        assert_eq!(change.changed["u1"]["Email"], "s1");
-    }
-
-    #[test]
-    fn parses_multi_account_multi_type() {
-        let json = r#"{
-            "@type": "StateChange",
-            "changed": {
-                "acc-a": {"Email": "e1", "Mailbox": "m1"},
-                "acc-b": {"Email": "e2"}
-            }
-        }"#;
-        let change = JmapStateChange::parse(json).unwrap();
-        assert_eq!(change.changed.len(), 2);
-        assert_eq!(change.changed["acc-a"]["Mailbox"], "m1");
-        assert_eq!(change.changed["acc-b"]["Email"], "e2");
-    }
-
-    #[test]
-    fn empty_data_is_keep_alive() {
-        let change = JmapStateChange::parse("").unwrap();
-        assert!(change.changed.is_empty());
-
-        let change = JmapStateChange::parse("   \n  ").unwrap();
-        assert!(change.changed.is_empty());
-    }
-
-    #[test]
-    fn wrong_type_field_rejected() {
-        let json = r#"{"@type":"NotAStateChange","changed":{}}"#;
-        match JmapStateChange::parse(json) {
-            Err(JmapStateChangeParseError::UnexpectedType(t)) => assert_eq!(t, "NotAStateChange"),
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn invalid_json_rejected() {
-        match JmapStateChange::parse("{not json") {
-            Err(JmapStateChangeParseError::InvalidJson(_)) => {}
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn missing_changed_field_defaults_to_empty() {
-        let json = r#"{"@type":"StateChange"}"#;
-        let change = JmapStateChange::parse(json).unwrap();
-        assert!(change.changed.is_empty());
     }
 }

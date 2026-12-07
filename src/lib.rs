@@ -84,9 +84,9 @@
 //! conversions under their own feature. `client`, on by default, adds the
 //! coroutines, the `Foo/set` patches built from a conversion, the client
 //! trait pair, and io-free, io-http's `client` feature, log and secrecy.
-//! `std`, on by default, adds the blocking client on pimalaya-stream's
-//! network host; it picks no TLS provider, the application enables one
-//! on pimalaya-stream.
+//! `std`, on by default, adds the connect options and the blocking client
+//! on pimalaya-stream's network host; it picks no TLS provider, the
+//! application enables one on pimalaya-stream.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -121,7 +121,7 @@
 //!
 //! [`JmapClient`]: client::JmapClient
 //! [`JmapClientAsync`]: client::JmapClientAsync
-//! [`JmapClientStd`]: client::JmapClientStd
+//! [`JmapClientStd`]: client::std::JmapClientStd
 //!
 //! ## The coroutines
 //!
@@ -156,5 +156,3 @@ pub mod client;
 pub mod rfc8620;
 pub mod rfc8621;
 pub mod rfc9610;
-#[cfg(all(test, feature = "client"))]
-mod script;

@@ -1,3 +1,5 @@
+//! # Thread/changes
+//!
 //! JMAP `Thread/changes` coroutine (RFC 8621 §3.2): the generic
 //! [`jmap_changes`] with the JMAP-Mail capability set.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc8621::thread::changes::JmapThreadChangesOptions,
 //! };
 //! use secrecy::SecretString;

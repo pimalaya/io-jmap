@@ -1,3 +1,5 @@
+//! # ContactCard/get
+//!
 //! JMAP `ContactCard/get` coroutine (RFC 9610 §3.1): wraps the generic
 //! [`jmap_get`] with the JMAP-Contacts capability set.
 //!
@@ -5,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, JmapClientStd},
+//!     client::{JmapClient, std::JmapClientStd},
 //!     rfc9610::contact_card::get::JmapContactCardGetOptions,
 //! };
 //! use secrecy::SecretString;
