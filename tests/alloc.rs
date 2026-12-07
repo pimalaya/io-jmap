@@ -11,7 +11,7 @@ use std::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
 };
@@ -104,7 +104,7 @@ fn unmodelled_properties_cost_no_allocation() {
         Vec::new(),
         opts
     ));
-    let mut pump = Pump::<Http, _, _>::new(get, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(get, ReadBufferNone::default());
 
     let PumpState::Yielded {
         request: HttpYield::Send(_),

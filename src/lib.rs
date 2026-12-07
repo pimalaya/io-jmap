@@ -21,7 +21,7 @@
 //! use std::pin::pin;
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::ReadBufferNone,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
 //! };
@@ -42,7 +42,8 @@
 //! let url = Url::parse("https://example.com/").unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! let coroutine = pin!(jmap_session_get(Io::<Http>::new(), &auth, &url));
-//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+//! let mut pump =
+//!     Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 //!
 //! let session = loop {
 //!     match pump.resume() {

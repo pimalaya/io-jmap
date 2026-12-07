@@ -7,7 +7,7 @@ use core::{future::Future, pin::pin};
 use alloc::{format, string::String, vec::Vec};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
+    buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
     io::Io,
     net::{Handle, Net, NetOutput, NetYield},
     pump::{Pump, PumpState},
@@ -69,7 +69,7 @@ impl<T> Run<T> {
 /// `RedirectDecide` reply only when it decides otherwise.
 pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
     let mut replies = replies.into_iter().peekable();
     let mut asked = Vec::new();
 
@@ -260,7 +260,7 @@ const HANDLE: Handle = Handle(0);
 /// The request `coroutine` sends first, the coroutine dropped there.
 pub(crate) fn request<F: Future>(coroutine: F) -> HttpRequest {
     let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 
     match pump.resume() {
         PumpState::Yielded {
