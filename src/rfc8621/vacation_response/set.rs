@@ -50,52 +50,6 @@ use crate::{
     },
 };
 
-/// Per-object error returned in `VacationResponse/set` responses
-/// (RFC 8621 §8).
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum JmapVacationResponseSetItemError {
-    /// Standard set error (RFC 8620 §5.3): patch could not be applied.
-    InvalidPatch {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): one or more properties were invalid.
-    InvalidProperties {
-        /// Optional human-readable detail.
-        description: Option<String>,
-        /// The invalid property names.
-        #[serde(default)]
-        properties: Vec<String>,
-    },
-    /// A set error type this library does not model, kept as the server
-    /// named it.
-    #[serde(untagged)]
-    Other {
-        /// The error type, empty when the server named none.
-        #[serde(rename = "type")]
-        type_name: String,
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-}
-
-impl fmt::Display for JmapVacationResponseSetItemError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPatch { description } => write_described(f, "invalidPatch", description),
-            Self::InvalidProperties {
-                description,
-                properties,
-            } => write_properties(f, description, properties),
-            Self::Other {
-                type_name,
-                description,
-            } => write_described(f, type_name, description),
-        }
-    }
-}
-
 /// Failure causes during a JMAP `VacationResponse/set` flow.
 #[derive(Debug)]
 pub enum JmapVacationResponseSetError {
@@ -163,6 +117,52 @@ impl From<JmapSendError> for JmapVacationResponseSetError {
 impl From<JmapMethodError> for JmapVacationResponseSetError {
     fn from(err: JmapMethodError) -> Self {
         Self::Method(err)
+    }
+}
+
+/// Per-object error returned in `VacationResponse/set` responses
+/// (RFC 8621 §8).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum JmapVacationResponseSetItemError {
+    /// Standard set error (RFC 8620 §5.3): patch could not be applied.
+    InvalidPatch {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): one or more properties were invalid.
+    InvalidProperties {
+        /// Optional human-readable detail.
+        description: Option<String>,
+        /// The invalid property names.
+        #[serde(default)]
+        properties: Vec<String>,
+    },
+    /// A set error type this library does not model, kept as the server
+    /// named it.
+    #[serde(untagged)]
+    Other {
+        /// The error type, empty when the server named none.
+        #[serde(rename = "type")]
+        type_name: String,
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+}
+
+impl fmt::Display for JmapVacationResponseSetItemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPatch { description } => write_described(f, "invalidPatch", description),
+            Self::InvalidProperties {
+                description,
+                properties,
+            } => write_properties(f, description, properties),
+            Self::Other {
+                type_name,
+                description,
+            } => write_described(f, type_name, description),
+        }
     }
 }
 

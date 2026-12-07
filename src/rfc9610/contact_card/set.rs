@@ -46,6 +46,49 @@ use crate::{
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::JmapContactCard},
 };
 
+/// Failure causes during a JMAP `ContactCard/set` flow.
+#[derive(Debug)]
+pub enum JmapContactCardSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed.
+    Set(JmapSetError),
+}
+
+impl fmt::Display for JmapContactCardSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP ContactCard/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP ContactCard/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP ContactCard/set failed"),
+        }
+    }
+}
+
+impl Error for JmapContactCardSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapContactCardSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapContactCardSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
+}
+
 /// Per-object error returned in `ContactCard/set` responses (RFC 9610 §3.5).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -115,49 +158,6 @@ impl fmt::Display for JmapContactCardSetItemError {
                 description,
             } => write_described(f, type_name, description),
         }
-    }
-}
-
-/// Failure causes during a JMAP `ContactCard/set` flow.
-#[derive(Debug)]
-pub enum JmapContactCardSetError {
-    /// The session names no account to address the call to.
-    Account(JmapSessionAccountError),
-    /// The method arguments could not be serialized.
-    SerializeArgs(serde_json::Error),
-    /// The inner generic set coroutine failed.
-    Set(JmapSetError),
-}
-
-impl fmt::Display for JmapContactCardSetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Account(..) => f.write_str("JMAP ContactCard/set failed"),
-            Self::SerializeArgs(..) => f.write_str("JMAP ContactCard/set failed: serialize args"),
-            Self::Set(..) => f.write_str("JMAP ContactCard/set failed"),
-        }
-    }
-}
-
-impl Error for JmapContactCardSetError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Account(err) => Some(err),
-            Self::SerializeArgs(err) => Some(err),
-            Self::Set(err) => Some(err),
-        }
-    }
-}
-
-impl From<JmapSessionAccountError> for JmapContactCardSetError {
-    fn from(err: JmapSessionAccountError) -> Self {
-        Self::Account(err)
-    }
-}
-
-impl From<JmapSetError> for JmapContactCardSetError {
-    fn from(err: JmapSetError) -> Self {
-        Self::Set(err)
     }
 }
 

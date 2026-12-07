@@ -48,6 +48,49 @@ use crate::{
     },
 };
 
+/// Failure causes during a JMAP `Calendar/set` flow.
+#[derive(Debug)]
+pub enum JmapCalendarSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed.
+    Set(JmapSetError),
+}
+
+impl fmt::Display for JmapCalendarSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Calendar/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Calendar/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP Calendar/set failed"),
+        }
+    }
+}
+
+impl Error for JmapCalendarSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapCalendarSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
+}
+
 /// Per-object error returned in `Calendar/set` responses.
 ///
 /// Covers the standard RFC 8620 §5.3 set errors plus the draft's
@@ -122,49 +165,6 @@ impl fmt::Display for JmapCalendarSetItemError {
                 description,
             } => write_described(f, type_name, description),
         }
-    }
-}
-
-/// Failure causes during a JMAP `Calendar/set` flow.
-#[derive(Debug)]
-pub enum JmapCalendarSetError {
-    /// The session names no account to address the call to.
-    Account(JmapSessionAccountError),
-    /// The method arguments could not be serialized.
-    SerializeArgs(serde_json::Error),
-    /// The inner generic set coroutine failed.
-    Set(JmapSetError),
-}
-
-impl fmt::Display for JmapCalendarSetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Account(..) => f.write_str("JMAP Calendar/set failed"),
-            Self::SerializeArgs(..) => f.write_str("JMAP Calendar/set failed: serialize args"),
-            Self::Set(..) => f.write_str("JMAP Calendar/set failed"),
-        }
-    }
-}
-
-impl Error for JmapCalendarSetError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Account(err) => Some(err),
-            Self::SerializeArgs(err) => Some(err),
-            Self::Set(err) => Some(err),
-        }
-    }
-}
-
-impl From<JmapSessionAccountError> for JmapCalendarSetError {
-    fn from(err: JmapSessionAccountError) -> Self {
-        Self::Account(err)
-    }
-}
-
-impl From<JmapSetError> for JmapCalendarSetError {
-    fn from(err: JmapSetError) -> Self {
-        Self::Set(err)
     }
 }
 

@@ -47,6 +47,49 @@ use crate::{
     rfc8621::{JMAP_MAIL_CAPABILITY, email::JmapEmail},
 };
 
+/// Failure causes during a JMAP `Email/set` flow.
+#[derive(Debug)]
+pub enum JmapEmailSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed.
+    Set(JmapSetError),
+}
+
+impl fmt::Display for JmapEmailSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Email/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP Email/set failed"),
+        }
+    }
+}
+
+impl Error for JmapEmailSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapEmailSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
+}
+
 /// Per-object error returned in `Email/set` responses (RFC 8621 §4.7).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -157,49 +200,6 @@ impl fmt::Display for JmapEmailSetItemError {
                 description,
             } => write_described(f, type_name, description),
         }
-    }
-}
-
-/// Failure causes during a JMAP `Email/set` flow.
-#[derive(Debug)]
-pub enum JmapEmailSetError {
-    /// The session names no account to address the call to.
-    Account(JmapSessionAccountError),
-    /// The method arguments could not be serialized.
-    SerializeArgs(serde_json::Error),
-    /// The inner generic set coroutine failed.
-    Set(JmapSetError),
-}
-
-impl fmt::Display for JmapEmailSetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Account(..) => f.write_str("JMAP Email/set failed"),
-            Self::SerializeArgs(..) => f.write_str("JMAP Email/set failed: serialize args"),
-            Self::Set(..) => f.write_str("JMAP Email/set failed"),
-        }
-    }
-}
-
-impl Error for JmapEmailSetError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Account(err) => Some(err),
-            Self::SerializeArgs(err) => Some(err),
-            Self::Set(err) => Some(err),
-        }
-    }
-}
-
-impl From<JmapSessionAccountError> for JmapEmailSetError {
-    fn from(err: JmapSessionAccountError) -> Self {
-        Self::Account(err)
-    }
-}
-
-impl From<JmapSetError> for JmapEmailSetError {
-    fn from(err: JmapSetError) -> Self {
-        Self::Set(err)
     }
 }
 

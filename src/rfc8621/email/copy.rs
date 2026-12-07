@@ -55,6 +55,69 @@ use crate::{
     rfc8621::{JMAP_MAIL_CAPABILITY, email::JmapEmail},
 };
 
+/// Failure causes during a JMAP `Email/copy` flow.
+#[derive(Debug)]
+pub enum JmapEmailCopyError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The response carried no method response.
+    MissingResponse,
+    /// The inner send coroutine failed.
+    Send(JmapSendError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The method response could not be parsed.
+    ParseResponse(serde_json::Error),
+    /// The server returned a method-level error.
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapEmailCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/copy failed"),
+            Self::MissingResponse => {
+                f.write_str("JMAP Email/copy failed: missing response in method_responses")
+            }
+            Self::Send(..) => f.write_str("JMAP Email/copy failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Email/copy failed: serialize args"),
+            Self::ParseResponse(..) => f.write_str("JMAP Email/copy failed: parse response"),
+            Self::Method(..) => f.write_str("JMAP Email/copy failed"),
+        }
+    }
+}
+
+impl Error for JmapEmailCopyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailCopyError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapEmailCopyError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapEmailCopyError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
+}
+
 /// Per-object error returned in `Email/copy` responses (RFC 8621 §4.10).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -142,69 +205,6 @@ impl fmt::Display for JmapEmailCopyItemError {
                 description,
             } => write_described(f, type_name, description),
         }
-    }
-}
-
-/// Failure causes during a JMAP `Email/copy` flow.
-#[derive(Debug)]
-pub enum JmapEmailCopyError {
-    /// The session names no account to address the call to.
-    Account(JmapSessionAccountError),
-    /// The response carried no method response.
-    MissingResponse,
-    /// The inner send coroutine failed.
-    Send(JmapSendError),
-    /// The method arguments could not be serialized.
-    SerializeArgs(serde_json::Error),
-    /// The method response could not be parsed.
-    ParseResponse(serde_json::Error),
-    /// The server returned a method-level error.
-    Method(JmapMethodError),
-}
-
-impl fmt::Display for JmapEmailCopyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Account(..) => f.write_str("JMAP Email/copy failed"),
-            Self::MissingResponse => {
-                f.write_str("JMAP Email/copy failed: missing response in method_responses")
-            }
-            Self::Send(..) => f.write_str("JMAP Email/copy failed"),
-            Self::SerializeArgs(..) => f.write_str("JMAP Email/copy failed: serialize args"),
-            Self::ParseResponse(..) => f.write_str("JMAP Email/copy failed: parse response"),
-            Self::Method(..) => f.write_str("JMAP Email/copy failed"),
-        }
-    }
-}
-
-impl Error for JmapEmailCopyError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Account(err) => Some(err),
-            Self::Send(err) => Some(err),
-            Self::SerializeArgs(err) => Some(err),
-            Self::ParseResponse(err) => Some(err),
-            Self::Method(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<JmapSessionAccountError> for JmapEmailCopyError {
-    fn from(err: JmapSessionAccountError) -> Self {
-        Self::Account(err)
-    }
-}
-
-impl From<JmapSendError> for JmapEmailCopyError {
-    fn from(err: JmapSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-impl From<JmapMethodError> for JmapEmailCopyError {
-    fn from(err: JmapMethodError) -> Self {
-        Self::Method(err)
     }
 }
 
