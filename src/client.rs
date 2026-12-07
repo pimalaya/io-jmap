@@ -703,12 +703,13 @@ macro_rules! jmap_client_methods {
         /// itself: every request carries the `Authorization` of
         /// [`Self::http_auth`], which following would send to an origin
         /// the coroutine never chose. A platform stack following redirects
-        /// by default must have that turned off. The session discovery
-        /// alone follows redirects, the protocol putting them there: it
-        /// asks [`HttpRedirectDecide`] first, proposing to follow with the
-        /// credential on the same origin and to stop on another, and the
-        /// host answers it to decide, or leaves it to io-http's layer,
-        /// which replies the proposal ([`Self::session_get`]). Any other
+        /// by default must have that turned off. The session discovery and
+        /// the blob download alone follow redirects, the protocol putting
+        /// them there: each asks [`HttpRedirectDecide`] first, proposing to
+        /// follow with the credential on the same origin and to stop on
+        /// another, and the host answers it to decide, or leaves it to
+        /// io-http's layer, which replies the proposal
+        /// ([`Self::session_get`], [`Self::blob_download`]). Any other
         /// method reads a 3xx as an unexpected redirect.
         ///
         /// A host may resend a safe request: io-http's layer, which
@@ -796,6 +797,12 @@ macro_rules! jmap_client_methods {
             /// Downloads a blob from `download_url` (RFC 8620 §6.2), bounded
             /// by [`Self::max_blob_len`]. The caller resolves the session's
             /// `downloadUrl` template ([`JmapSession::resolve_download_url`]).
+            ///
+            /// A redirect asks the host to decide (`HttpRedirectDecide`),
+            /// proposing to follow it with the credential when it keeps the
+            /// origin and to stop otherwise, and is followed as decided, five
+            /// times at most; one leaving https, one not followed, or a sixth
+            /// one, fails with `BlobDownload(UnexpectedRedirect)`.
             fn blob_download(&mut self, download_url: &Url) -> Result<Vec<u8>, JmapClientError> {
                 let auth = self.http_auth().clone();
                 let max_len = self.max_blob_len();
@@ -850,7 +857,8 @@ macro_rules! jmap_client_methods {
         /// ([`HttpYield::set_profile`]), bounds each read, hands a 3xx
         /// response back unchanged, never following it, answering
         /// [`HttpRedirectDecide`] to decide a redirect of the session
-        /// discovery, and never sends a method call or an upload twice.
+        /// discovery or of a blob download, and never sends a method call
+        /// or an upload twice.
         ///
         /// [`run`]: Self::run
         /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide

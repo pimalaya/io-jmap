@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING**: Changed `JmapClientStd::session` to an `Option<Arc<JmapSession>>`, and `JmapClientStd::from_parts` to take an `Arc<JmapSession>`.
 
   The client shares its session with the coroutine of each method, a call costing a reference count. `JmapClient::session` gives the `Arc`, `set_session` takes one.
+- **BREAKING**: Changed `jmap_blob_download` to follow a redirect as its host decides, as `jmap_session_get` does: it asks io-http's `HttpRedirectDecide`, proposing `FollowWithAuth` on the same origin and `Stop` on another, follows as decided (a cross-origin follow carrying the credential only on `FollowWithAuth`), five redirects at most (`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`), each keeping `max_len`, and never follows one from https to another scheme. Its vocabulary is bounded by `Yields<HttpSend> + Yields<HttpRedirectDecide>`, which io-http's `Http` satisfies. Through io-http's layer (`JmapClientStd`), a same-origin redirect of a download is now followed where it failed; another origin still fails with `UnexpectedRedirect`.
 - Moved the `client` module under the `client` feature, building with no std: the `JmapClient` and `JmapClientAsync` pair, `JmapClientError` and `IO` need neither pimalaya-stream nor std; `JmapClientStd` and `JmapClientStdConnectOptions` stay under `std`. io-http is now a dependency of the bare crate (with no feature, no_std), whose `HttpUrlLog` shows the URLs of `JmapSession`'s `Debug`.
 
 ### Added

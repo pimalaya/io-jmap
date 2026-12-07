@@ -1,8 +1,16 @@
 //! JMAP blob download coroutine (RFC 8620 §6.2): [`jmap_blob_download`] GETs
 //! the caller-resolved download URL and returns the response body.
 //!
-//! A redirect fails with [`JmapBlobDownloadError::UnexpectedRedirect`]: a
-//! download follows none.
+//! A redirect asks io-http's [`HttpRedirectDecide`] through
+//! [`http_redirect_follow`], proposing to follow with the credential when it
+//! keeps the scheme, host and port, and to stop otherwise: a server may hand
+//! its blobs out from another host. A host delegating to io-http's layer
+//! gets that proposal, so a redirect to another origin fails with
+//! [`JmapBlobDownloadError::UnexpectedRedirect`]. A host answering the
+//! request itself decides, a cross-origin follow carrying the credential
+//! only on [`HttpRedirectDecision::FollowWithAuth`]. A redirect from https
+//! to another scheme is never followed, and the coroutine follows
+//! [`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`] redirects at most.
 //!
 //! # Example
 //!
@@ -32,7 +40,10 @@ use alloc::vec::Vec;
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    coroutine::{
+        HttpRedirectDecide, HttpRedirectDecision, HttpSend, HttpSendError, HttpSendParams,
+        http_redirect_follow, http_send,
+    },
     rfc9110::{request::HttpRequest, send::HttpRedirect},
 };
 use log::{debug, trace};
@@ -41,11 +52,17 @@ use url::Url;
 
 use io_http::rfc3986::redact::HttpUrlLog;
 
+/// How many redirects [`jmap_blob_download`] follows.
+pub const JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS: usize = 5;
+
 /// Failure causes during the JMAP blob-download flow.
 pub enum JmapBlobDownloadError {
     /// The server answered with a non-2xx status.
     HttpStatus(u16),
-    /// The server answered with a redirect, to this URL.
+    /// The server redirected and the host decided to stop (by default on
+    /// another origin), the redirect left https, or it came past
+    /// [`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`]: this URL is the redirect not
+    /// followed.
     UnexpectedRedirect(Url),
     /// The HTTP exchange failed, or the blob exceeded its bound
     /// (`BodyTooLarge`).
@@ -96,45 +113,86 @@ impl fmt::Debug for JmapBlobDownloadError {
 
 /// Downloads the blob at `download_url`, the fully resolved download URL
 /// (no template placeholders), failing once it exceeds `max_len` bytes
-/// ([`HTTP_DEFAULT_MAX_BODY_LEN`] for io-http's default).
+/// ([`HTTP_DEFAULT_MAX_BODY_LEN`] for io-http's default) on any request.
+///
+/// A redirect asks [`HttpRedirectDecide`], proposing
+/// [`HttpRedirectDecision::FollowWithAuth`] on the same origin and
+/// [`HttpRedirectDecision::Stop`] on another, and is followed as the host
+/// decides, [`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`] times at most. A redirect
+/// from https to another scheme fails without asking: the credential, or
+/// the blob, would go in clear.
 ///
 /// [`HTTP_DEFAULT_MAX_BODY_LEN`]: io_http::rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN
-pub async fn jmap_blob_download<V: Yields<HttpSend>>(
+pub async fn jmap_blob_download<V>(
     io: Io<V>,
     http_auth: &SecretString,
     download_url: &Url,
     max_len: usize,
-) -> Result<Vec<u8>, JmapBlobDownloadError> {
+) -> Result<Vec<u8>, JmapBlobDownloadError>
+where
+    V: Yields<HttpSend> + Yields<HttpRedirectDecide>,
+{
     let request =
         HttpRequest::get(download_url.clone()).header("Authorization", http_auth.expose_secret());
 
-    debug!("download blob");
-    trace!("download url: {}", HttpUrlLog(download_url.as_str()));
-
-    let params = HttpSendParams {
+    let mut send = HttpSendParams {
         max_body_len: max_len,
         ..HttpSendParams::new(request)
     };
 
-    let response = http_send(io, params).await?;
+    let mut redirects = 0;
 
-    if let Some(redirect) = HttpRedirect::from_response(download_url, &response) {
-        return Err(JmapBlobDownloadError::UnexpectedRedirect(redirect.url));
+    loop {
+        debug!("download blob");
+        trace!("download url: {}", HttpUrlLog(send.request.url.as_str()));
+
+        let response = http_send(io, send.clone()).await?;
+
+        if let Some(redirect) = HttpRedirect::from_response(&send.request.url, &response) {
+            let downgrade =
+                send.request.url.scheme() == "https" && redirect.url.scheme() != "https";
+
+            if redirects < JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS && !downgrade {
+                let next = http_redirect_follow(io, &send, &response, jmap_blob_redirect).await;
+
+                if let Some(next) = next {
+                    redirects += 1;
+                    send = next;
+                    continue;
+                }
+            }
+
+            return Err(JmapBlobDownloadError::UnexpectedRedirect(redirect.url));
+        }
+
+        if !response.status.is_success() {
+            return Err(JmapBlobDownloadError::HttpStatus(*response.status));
+        }
+
+        return Ok(response.body);
     }
+}
 
-    if !response.status.is_success() {
-        return Err(JmapBlobDownloadError::HttpStatus(*response.status));
+/// What [`jmap_blob_download`] proposes for `redirect`: to follow with the
+/// credential on the same origin, to stop on another.
+fn jmap_blob_redirect(redirect: &HttpRedirect) -> HttpRedirectDecision {
+    if redirect.same_origin {
+        HttpRedirectDecision::FollowWithAuth
+    } else {
+        HttpRedirectDecision::Stop
     }
-
-    Ok(response.body)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::{
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
 
     use io_http::{
-        coroutine::{Http, HttpOutput},
+        coroutine::{Http, HttpOutput, HttpYield},
         rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
         rfc9112::send::Http11SendError,
     };
@@ -175,17 +233,199 @@ mod tests {
         assert!(matches!(err, JmapBlobDownloadError::HttpStatus(404)));
     }
 
+    fn redirect(location: &str) -> HttpOutput<'static> {
+        send_with(302, &[("Location", location)])
+    }
+
+    fn downloads(replies: Vec<HttpOutput<'static>>) -> Run<Result<Vec<u8>, JmapBlobDownloadError>> {
+        let auth = SecretString::from("Bearer test");
+        let url = make_url();
+        let download = jmap_blob_download(IO, &auth, &url, HTTP_DEFAULT_MAX_BODY_LEN);
+        script(download, replies)
+    }
+
+    /// The authorization header values `run` sent, one per request.
+    fn auths(run: &Run<Result<Vec<u8>, JmapBlobDownloadError>>) -> Vec<Option<String>> {
+        let requests = run.requests();
+        let auths = requests.iter().map(|request| {
+            let auth = request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Authorization");
+            auth.map(|(_, value)| value.clone())
+        });
+        auths.collect()
+    }
+
+    /// The host says stop, as io-http's layer replies for another origin:
+    /// the redirect fails, nothing sent to its target.
     #[test]
     fn redirect_yields_redirect() {
         let location = "https://cdn.example.com/blob";
-        let err = run(send_with(302, &[("Location", location)])).unwrap_err();
+        let run = downloads(vec![redirect(location)]);
 
-        match err {
-            JmapBlobDownloadError::UnexpectedRedirect(url) => {
+        match &run.output {
+            Err(JmapBlobDownloadError::UnexpectedRedirect(url)) => {
                 assert_eq!(url.host_str(), Some("cdn.example.com"));
             }
             err => panic!("expected UnexpectedRedirect, got {err:?}"),
         }
+
+        assert_eq!(run.requests().len(), 1);
+        let decides = run.decides();
+        assert_eq!(decides.len(), 1);
+        assert!(!decides[0].same_origin);
+        assert_eq!(decides[0].proposed, HttpRedirectDecision::Stop);
+    }
+
+    #[test]
+    fn same_origin_redirect_is_followed_with_the_credential() {
+        let run = downloads(vec![redirect("/jmap/blob/b1"), ok(b"hello blob")]);
+
+        assert_eq!(run.output.as_deref().unwrap(), b"hello blob");
+        assert_eq!(
+            run.decides()[0].proposed,
+            HttpRedirectDecision::FollowWithAuth
+        );
+        assert_eq!(run.requests()[1].url.path(), "/jmap/blob/b1");
+
+        let auth = Some(String::from("Bearer test"));
+        assert_eq!(auths(&run), [auth.clone(), auth]);
+    }
+
+    #[test]
+    fn host_following_another_origin_without_auth_drops_the_credential() {
+        let location = "https://cdn.example.com/blob";
+        let follow = decide(HttpRedirectDecision::FollowWithoutAuth);
+        let run = downloads(vec![redirect(location), follow, ok(b"hello blob")]);
+
+        assert_eq!(run.output.as_deref().unwrap(), b"hello blob");
+        assert_eq!(run.requests()[1].url.as_str(), location);
+        assert_eq!(auths(&run), [Some(String::from("Bearer test")), None]);
+    }
+
+    /// Every hop keeps the blob's bound.
+    #[test]
+    fn a_followed_redirect_keeps_the_bound() {
+        let auth = SecretString::from("Bearer test");
+        let url = make_url();
+        let download = jmap_blob_download(IO, &auth, &url, 4);
+        let run = script(download, vec![redirect("/jmap/blob/b1"), ok(b"blob")]);
+        let sends = run.asked.iter().filter_map(|ask| match ask {
+            HttpYield::Send(params) => Some(params.max_body_len),
+            _ => None,
+        });
+
+        assert_eq!(sends.collect::<Vec<_>>(), [4, 4]);
+    }
+
+    /// A redirect from https to plain http is never followed, whatever the
+    /// host would decide: the host is not even asked.
+    #[test]
+    fn a_redirect_leaving_https_is_refused_unasked() {
+        let location = "http://api.example.com/jmap/blob/b1";
+        let run = downloads(vec![redirect(location)]);
+
+        assert!(matches!(
+            &run.output,
+            Err(JmapBlobDownloadError::UnexpectedRedirect(url)) if url.scheme() == "http"
+        ));
+        assert_eq!(run.requests().len(), 1);
+        assert!(run.decides().is_empty());
+    }
+
+    /// io-http's layer replies what the coroutine proposed: a same-origin
+    /// redirect is followed, another is not, nothing sent to its target.
+    #[test]
+    fn layer_answers_the_decision_with_the_proposal() {
+        let auth = SecretString::from("Bearer test");
+        let max_len = HTTP_DEFAULT_MAX_BODY_LEN;
+        let blob: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nblob";
+
+        let same: &[u8] =
+            b"HTTP/1.1 302 Found\r\nLocation: /jmap/blob/b1\r\nContent-Length: 0\r\n\r\n";
+        let url = make_url();
+        let download = jmap_blob_download(IO, &auth, &url, max_len);
+        let (output, written) = layered(download, &[same, blob]);
+        assert_eq!(output.unwrap(), b"blob");
+        let written = String::from_utf8(written).unwrap();
+        assert!(
+            written.contains("GET /jmap/blob/b1 HTTP/1.1\r\n"),
+            "{written}"
+        );
+
+        let other: &[u8] = b"HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com/blob\r\nContent-Length: 0\r\n\r\n";
+        let url = make_url();
+        let download = jmap_blob_download(IO, &auth, &url, max_len);
+        let (output, written) = layered(download, &[other]);
+        assert!(matches!(
+            output,
+            Err(JmapBlobDownloadError::UnexpectedRedirect(url))
+                if url.host_str() == Some("cdn.example.com")
+        ));
+        let written = String::from_utf8(written).unwrap();
+        assert_eq!(written.matches("GET ").count(), 1, "{written}");
+    }
+
+    /// The bound holds whatever the host decides: five redirects are
+    /// followed, the sixth fails without asking.
+    #[test]
+    fn redirects_bounded_whatever_the_host_decides() {
+        let location = "https://cdn.example.com/blob";
+        let mut replies = Vec::new();
+
+        for _ in 0..JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS {
+            replies.push(redirect(location));
+            replies.push(decide(HttpRedirectDecision::FollowWithoutAuth));
+        }
+
+        replies.push(redirect(location));
+        let run = downloads(replies);
+
+        assert!(matches!(
+            run.output,
+            Err(JmapBlobDownloadError::UnexpectedRedirect(_))
+        ));
+        assert_eq!(run.requests().len(), 6);
+        assert_eq!(run.decides().len(), 5);
+    }
+
+    /// A credential a hop dropped stays dropped: a later hop back to the
+    /// API origin, followed with auth, has none to carry.
+    #[test]
+    fn a_dropped_credential_stays_dropped() {
+        let cdn = redirect("https://cdn.example.com/blob");
+        let without = decide(HttpRedirectDecision::FollowWithoutAuth);
+        let back = redirect("https://api.example.com/jmap/blob/b1");
+        let with = decide(HttpRedirectDecision::FollowWithAuth);
+        let run = downloads(vec![cdn, without, back, with, ok(b"blob")]);
+
+        assert_eq!(run.output.as_deref().unwrap(), b"blob");
+        assert_eq!(auths(&run), [Some(String::from("Bearer test")), None, None]);
+    }
+
+    /// Every redirect status is followed, not only 302.
+    #[test]
+    fn every_redirect_status_is_followed() {
+        for status in [301, 302, 303, 307, 308] {
+            let moved = send_with(status, &[("Location", "/jmap/blob/b1")]);
+            let run = downloads(vec![moved, ok(b"blob")]);
+
+            assert_eq!(run.output.as_deref().unwrap(), b"blob", "{status}");
+            assert_eq!(run.requests()[1].url.path(), "/jmap/blob/b1", "{status}");
+        }
+    }
+
+    /// A 3xx carrying no location is no redirect: it reads as its status.
+    #[test]
+    fn a_redirect_without_location_reads_as_its_status() {
+        let run = downloads(vec![send(302, b"")]);
+
+        assert!(matches!(
+            run.output,
+            Err(JmapBlobDownloadError::HttpStatus(302))
+        ));
+        assert!(run.decides().is_empty());
     }
 
     #[test]

@@ -227,6 +227,79 @@ fn session_redirect_closing_the_connection_is_followed_on_a_new_one() {
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
 }
 
+/// A blob download redirected on its own origin is followed, one
+/// redirected to another origin fails unsent, as io-http's layer
+/// replies the coroutine's proposal.
+#[test]
+fn blob_download_follows_a_redirect_on_its_origin_only() {
+    let api = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", api.local_addr().unwrap());
+    let other_url = format!("http://{}/blob", other.local_addr().unwrap());
+
+    let session = serde_json::json!({
+        "username": "alice",
+        "accounts": {},
+        "primaryAccounts": { "urn:ietf:params:jmap:mail": "A" },
+        "capabilities": { "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {} },
+        "apiUrl": format!("{base}/api"),
+        "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}/{{name}}"),
+        "uploadUrl": "",
+        "eventSourceUrl": "",
+        "state": "s",
+    })
+    .to_string();
+
+    let (served, seen) = mpsc::channel();
+    let api_connections = Arc::new(AtomicUsize::new(0));
+    let other_connections = Arc::new(AtomicUsize::new(0));
+
+    let accepted = api_connections.clone();
+    let location = other_url.clone();
+    thread::spawn(move || {
+        serve(api, accepted, move |path, _, out| match path {
+            "/.well-known/jmap" => json(out, &session),
+            "/download/A/B1/x.eml" => {
+                let head = "HTTP/1.1 302 Found\r\nLocation: /blobs/B1";
+                write!(out, "{head}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                true
+            }
+            "/download/A/B2/x.eml" => {
+                let head = format!("HTTP/1.1 302 Found\r\nLocation: {location}");
+                write!(out, "{head}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                true
+            }
+            _ => {
+                served.send(path.to_owned()).unwrap();
+                json(out, &format!("blob at {path}"))
+            }
+        })
+    });
+
+    let accepted = other_connections.clone();
+    thread::spawn(move || serve(other, accepted, |_, _, out| json(out, "elsewhere")));
+
+    let url: Url = base.parse().unwrap();
+    let auth = SecretString::from("Bearer t");
+    let mut client = JmapClientStd::connect(&url, auth, Default::default()).unwrap();
+
+    let download = |client: &JmapClientStd, blob| {
+        let session = client.session().unwrap();
+        let resolved = session.resolve_download_url("A", blob, "x.eml", "message/rfc822");
+        resolved.unwrap()
+    };
+
+    let followed = download(&client, "B1");
+    let data = client.blob_download(&followed).unwrap();
+    assert_eq!(String::from_utf8(data).unwrap(), "blob at /blobs/B1");
+    assert_eq!(seen.try_recv().unwrap(), "/blobs/B1");
+
+    let refused = download(&client, "B2");
+    let err = client.blob_download(&refused).unwrap_err();
+    assert!(err.to_string().contains("unexpected redirect"), "{err}");
+    assert_eq!(other_connections.load(Ordering::SeqCst), 0);
+}
+
 /// A server sending only pings: each hands control back, so that a
 /// caller checks its own stop condition at the server's pace.
 #[test]

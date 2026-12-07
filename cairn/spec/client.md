@@ -38,7 +38,7 @@ The `session` accessor of `JmapClient` and `JmapClientAsync` SHALL give the sess
 - THEN it opens one connection to each host
 
 ### Requirement: A host never follows a redirect
-A host answering the requests of `Http` SHALL hand a 3xx response back unchanged and SHALL NOT follow it itself: every request carries the `Authorization` of `http_auth`, which following would send to an origin the coroutine never chose. It SHALL answer `HttpRedirectDecide` to decide a redirect the session discovery asks about, or leave it to io-http's layer, which replies the proposal. The docs of `JmapClient` and `JmapClientAsync` SHALL say so, with the profile the host stamps (`HttpYield::set_profile`) and the read deadline `run` owes the coroutines, which read with none of their own.
+A host answering the requests of `Http` SHALL hand a 3xx response back unchanged and SHALL NOT follow it itself: every request carries the `Authorization` of `http_auth`, which following would send to an origin the coroutine never chose. It SHALL answer `HttpRedirectDecide` to decide a redirect the session discovery or a blob download asks about, or leave it to io-http's layer, which replies the proposal. The docs of `JmapClient` and `JmapClientAsync` SHALL say so, with the profile the host stamps (`HttpYield::set_profile`) and the read deadline `run` owes the coroutines, which read with none of their own.
 
 ### Requirement: The std client offers HTTP/1.1
 `JmapClientStd` SHALL offer `http/1.1` through ALPN, as io-http's `HttpClientStd` does, unless `tls.rustls.alpn` names protocols, which then replace it.
