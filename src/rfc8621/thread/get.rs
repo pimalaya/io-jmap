@@ -6,15 +6,22 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, std::JmapClientStd};
+//! use io_jmap::client::{JmapClientState, JmapRun};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
-//! let out = client.thread_get(vec!["t1".into()]).unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let out = app.jmap_thread_get(&mut state, vec!["t1".into()]).unwrap();
 //!
 //! println!("{} threads", out.threads.len());
 //! ```

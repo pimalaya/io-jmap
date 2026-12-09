@@ -2,8 +2,11 @@
 //!
 //! Runs a coroutine with no socket: each HTTP request it asks is answered with
 //! the next canned reply, of the same kind, and kept for the test to look at.
+//! [`net`] stands in for the servers in a test catalogue.
 
 #![allow(dead_code)]
+
+pub mod net;
 
 use core::{future::Future, pin::pin};
 
@@ -227,15 +230,16 @@ pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>)
         match request {
             NetYield::Connect(_) => answer.reply(NetOutput::Connect(Ok(HANDLE))),
             NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
-            NetYield::Write((_, bytes)) => {
-                written.extend_from_slice(&bytes);
+            NetYield::Write(params) => {
+                written.extend_from_slice(&params.bytes);
                 answer.reply(NetOutput::Write(Ok(())));
             }
             NetYield::Close(handle) => {
                 answer.buffers().remove(handle);
                 answer.reply(NetOutput::Close(Ok(())));
             }
-            NetYield::Read((handle, _)) => {
+            NetYield::Read(params) => {
+                let handle = params.handle;
                 let mut rest = reads.next().copied().unwrap_or_default();
 
                 loop {
@@ -252,6 +256,7 @@ pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>)
                     answer.buffers().filled(handle, n);
                 }
             }
+            _ => panic!("unexpected network request"),
         }
     };
 

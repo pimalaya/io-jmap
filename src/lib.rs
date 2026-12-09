@@ -12,12 +12,14 @@
 //! (`HttpStreamOpen`, `HttpStreamRead`, `HttpStreamClose`). Who answers
 //! them is the application's choice: io-http's layer over io-free's
 //! network requests, one connection per origin, or an HTTP stack of its
-//! own. The `std` feature ships a ready-made blocking client for callers
-//! who just want a working one.
+//! own. [`JmapRun`] runs every method on an application's `app!`
+//! catalogue through that layer, as one command each.
 //!
 //! A host answering `HttpSend` itself matches it in its own loop:
 //!
 //! ```rust
+//! # #[cfg(feature = "client")]
+//! # {
 //! use std::pin::pin;
 //!
 //! use io_free::{
@@ -68,6 +70,7 @@
 //! };
 //!
 //! assert_eq!(session.username, "alice");
+//! # }
 //! ```
 //!
 //! Every request goes up with the default network profile: a host serving
@@ -82,11 +85,10 @@
 //! and the data types) is always compiled, with io-http's no_std core for
 //! the URLs it shows redacted, and so are the `ical` and `vcard`
 //! conversions under their own feature. `client`, on by default, adds the
-//! coroutines, the `Foo/set` patches built from a conversion, the client
-//! trait pair, and io-free, io-http's `client` feature, log and secrecy.
-//! `std`, on by default, adds the connect options and the blocking client
-//! on pimalaya-stream's network host; it picks no TLS provider, the
-//! application enables one on pimalaya-stream.
+//! coroutines, the `Foo/set` patches built from a conversion, the
+//! extension traits and their state, and io-free, io-http's `client`
+//! feature, log and secrecy. The crate builds no host and picks no TLS
+//! provider: the application's catalogue does.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -113,15 +115,16 @@
 //! taking it already parsed so the caller bounds untrusted input.
 //!
 //! The optional [`client`] module (`client` feature) spans the RFC
-//! modules and therefore lives at the crate root: the [`JmapClient`] and
-//! [`JmapClientAsync`] trait pair, every method a default over one `run`
-//! an application implements on its own host, and, under `std`,
-//! [`JmapClientStd`], the blocking implementation over io-http's
-//! `HttpClientStd`.
+//! modules and therefore lives at the crate root: [`JmapRun`] and
+//! [`JmapRunAsync`], io-free's runners extended with one command per
+//! method by `run_traits!`, each running its coroutine inside io-http's
+//! layer on the application's `App`, and [`JmapClientState`], the
+//! connections, the credential and the session kept from command to
+//! command.
 //!
-//! [`JmapClient`]: client::JmapClient
-//! [`JmapClientAsync`]: client::JmapClientAsync
-//! [`JmapClientStd`]: client::std::JmapClientStd
+//! [`JmapRun`]: client::JmapRun
+//! [`JmapRunAsync`]: client::JmapRunAsync
+//! [`JmapClientState`]: client::JmapClientState
 //!
 //! ## The coroutines
 //!
@@ -139,15 +142,13 @@
 //!
 //! ## Conventions
 //!
-//! The crate is no_std with alloc; std only enters behind the `std`
-//! feature. Every public item carries the bare `Jmap` prefix, the
+//! The crate is no_std with alloc, whatever its features. Every public
+//! item carries the bare `Jmap` prefix, the
 //! protocol not being version-scoped. Logging follows the library
 //! rules: state changes at debug level, in-process steps and data
 //! dumps at trace level.
 
 extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
 pub mod calendars;
 #[cfg(feature = "client")]

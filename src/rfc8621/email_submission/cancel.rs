@@ -7,15 +7,23 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, std::JmapClientStd};
+//! use io_jmap::client::{JmapClientState, JmapRun};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
-//! let out = client.email_submission_cancel(vec!["s1".into()]).unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let ids = vec!["s1".into()];
+//! let out = app.jmap_email_submission_cancel(&mut state, ids).unwrap();
 //!
 //! println!("{} submissions canceled", out.updated.len());
 //! ```

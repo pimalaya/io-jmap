@@ -7,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc8621::vacation_response::set::JmapVacationResponseUpdate,
 //! };
 //! use secrecy::SecretString;
@@ -15,14 +15,21 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //! let patch = JmapVacationResponseUpdate {
 //!     is_enabled: Some(true),
 //!     subject: Some(Some("Out of office".into())),
 //!     ..Default::default()
 //! };
-//! let updated = client.vacation_response_set(patch).unwrap();
+//! let updated = app.jmap_vacation_response_set(&mut state, patch).unwrap();
 //!
 //! println!("updated: {updated:?}");
 //! ```

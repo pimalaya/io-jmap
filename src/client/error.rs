@@ -1,11 +1,9 @@
 //! # JMAP client error
 //!
-//! [`JmapClientError`], the error of every client surface, and the network
+//! [`JmapClientError`], the error of every JMAP command, and the network
 //! failure it may come from.
 
 use core::{error::Error, fmt};
-
-use alloc::boxed::Box;
 
 use io_http::coroutine::{HttpSendError, http_send_error};
 
@@ -41,7 +39,10 @@ use crate::{
     },
 };
 
-/// Errors returned by the client surfaces.
+/// Errors returned by the commands of [`JmapRun`] and [`JmapRunAsync`].
+///
+/// [`JmapRun`]: crate::client::JmapRun
+/// [`JmapRunAsync`]: crate::client::JmapRunAsync
 #[derive(Debug)]
 pub enum JmapClientError {
     /// The raw send coroutine failed.
@@ -140,14 +141,8 @@ pub enum JmapClientError {
     CalendarEventChanges(JmapCalendarEventChangesError),
     /// The `CalendarEvent/set` coroutine failed.
     CalendarEventSet(JmapCalendarEventSetError),
-    /// A method needing the session ran before `session_get`.
+    /// A command needing the session ran before `jmap_session_get`.
     MissingSession,
-    /// The implementor's own transport failed.
-    ///
-    /// The std client answers its network failures to the coroutine, so
-    /// they come back in its error; this variant is for failures outside
-    /// any coroutine, such as a JNI upcall or a runtime socket error.
-    Transport(Box<dyn Error + Send + Sync>),
 }
 
 impl JmapClientError {
@@ -169,10 +164,7 @@ impl JmapClientError {
     /// that a caller tells a network failure from a refusal without
     /// matching every method's error.
     pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        match self {
-            Self::Transport(err) => http_send_error(err.as_ref()),
-            err => http_send_error(err),
-        }
+        http_send_error(self)
     }
 }
 
@@ -228,9 +220,8 @@ impl fmt::Display for JmapClientError {
             Self::CalendarEventChanges(err) => fmt::Display::fmt(err, f),
             Self::CalendarEventSet(err) => fmt::Display::fmt(err, f),
             Self::MissingSession => {
-                f.write_str("JMAP client missing session; call `session_get` first")
+                f.write_str("JMAP client missing session; call `jmap_session_get` first")
             }
-            Self::Transport(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -286,8 +277,7 @@ impl Error for JmapClientError {
             Self::CalendarEventQuery(err) => err.source(),
             Self::CalendarEventChanges(err) => err.source(),
             Self::CalendarEventSet(err) => err.source(),
-            Self::Transport(err) => err.source(),
-            _ => None,
+            Self::MissingSession => None,
         }
     }
 }

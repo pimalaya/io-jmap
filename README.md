@@ -2,10 +2,10 @@
 
 JMAP client library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
 - Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole JMAP logic, asking [io-http](https://github.com/pimalaya/io-http)'s HTTP requests of their host, usable anywhere
-- High-level **blocking client**: io-http's layer over [pimalaya-stream](https://github.com/pimalaya/stream)'s network host, one connection per origin, behind the `JmapClient` and `JmapClientAsync` traits an application can implement on its own host
+- High-level **commands**: `JmapRun` and `JmapRunAsync`, io-free's runners extended with the JMAP methods, called on the application's `app!` catalogue through io-http's layer, one connection per origin; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
 
 ## Table of contents
 
@@ -30,7 +30,7 @@ This library is composed of 2 feature-gated layers:
 - **Calendars**: calendars and calendar events read and written, the JSCalendar payload kept as raw JSON and recurrence expanded by the server.
 - **vCard conversion** of contact cards, both ways (requires `vcard` feature)
 - **iCalendar conversion** of calendar objects into calendar events (requires `ical` feature)
-- **Blocking client** keeping one connection per origin, a blob URL on another host included (requires `std` feature, enabled by default). It picks no TLS provider: the application enables one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, keeping one connection per origin, a blob URL on another host included, whatever its net module.
 
 > [!TIP]
 > I/O JMAP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-jmap/latest/features).
@@ -50,6 +50,26 @@ This library is composed of 2 feature-gated layers:
 [draft]: https://datatracker.ietf.org/doc/html/draft-ietf-jmap-calendars
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `JmapRun` on it, lending each a `JmapClientState` that keeps the connections, the credential and the session from command to command:
+
+```rust,ignore
+use io_jmap::client::{JmapClientState, JmapRun};
+use secrecy::SecretString;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+let mut app = App::new(&config);
+let mut state = JmapClientState::new(SecretString::from("Bearer xyz"));
+
+let session = app.jmap_session_get(&mut state, &url)?;
+let mailboxes = app.jmap_mailbox_query(&mut state, Default::default())?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `JmapRunAsync`, each a `Send` future.
 
 See documentation at [docs.rs](https://docs.rs/io-jmap/latest/io_jmap).
 

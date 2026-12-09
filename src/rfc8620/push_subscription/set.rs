@@ -10,7 +10,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc8620::push_subscription::set::{
 //!         JmapPushSubscriptionCreate, JmapPushSubscriptionSetArgs,
 //!     },
@@ -20,8 +20,15 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //! let mut args = JmapPushSubscriptionSetArgs::default();
 //! args.create(
 //!     "c1",
@@ -31,7 +38,7 @@
 //!         ..Default::default()
 //!     },
 //! );
-//! let out = client.push_subscription_set(args).unwrap();
+//! let out = app.jmap_push_subscription_set(&mut state, args).unwrap();
 //!
 //! println!("created {} push subscriptions", out.created.len());
 //! ```

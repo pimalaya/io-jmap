@@ -8,17 +8,25 @@
 //! ```rust,no_run
 //! use io_jmap::{
 //!     calendars::calendar::changes::JmapCalendarChangesOptions,
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //! };
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
-//! let out = client
-//!     .calendar_changes("s1", JmapCalendarChangesOptions::default())
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let opts = JmapCalendarChangesOptions::default();
+//! let out = app
+//!     .jmap_calendar_changes(&mut state, "s1", opts)
 //!     .unwrap();
 //!
 //! println!("new state {}", out.new_state);

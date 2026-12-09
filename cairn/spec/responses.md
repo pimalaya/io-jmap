@@ -55,7 +55,7 @@ Every request-response coroutine SHALL ask its exchange with io-http's default b
 
 #### Scenario: A redirect closing the connection
 - GIVEN the same redirect with `Connection: close`
-- WHEN `JmapClient::session_get` runs
+- WHEN `JmapRun::jmap_session_get` runs
 - THEN it follows it on a new connection
 
 #### Scenario: A discovery redirected to plain http
@@ -82,7 +82,7 @@ Every request-response coroutine SHALL ask its exchange with io-http's default b
 - THEN the second request asks a bound of 2, and the download fails with `BodyTooLarge(2)` instead of reading 8 bytes again
 
 ### Requirement: Blob downloads take their own limit
-`jmap_blob_download` SHALL ask its exchange with its `max_len` as `HttpSendParams::max_body_len`, failing with `Send(Send(BodyTooLarge(n)))` once the bodies it read exceed it, `n` the bound left to the hop that crossed it (`max_len` with no redirect). `JmapClient::blob_download` SHALL pass `max_blob_len()`, `HTTP_DEFAULT_MAX_BODY_LEN` (256 MiB) unless the client sets its own.
+`jmap_blob_download` SHALL ask its exchange with its `max_len` as `HttpSendParams::max_body_len`, failing with `Send(Send(BodyTooLarge(n)))` once the bodies it read exceed it, `n` the bound left to the hop that crossed it (`max_len` with no redirect). `JmapRun::jmap_blob_download` SHALL pass the `max_blob_len` of its `JmapClientState`, `HTTP_DEFAULT_MAX_BODY_LEN` (256 MiB) unless the application sets its own.
 
 #### Scenario: A blob over the limit
 - GIVEN a `jmap_blob_download` whose `max_len` is 4, over io-http's layer
@@ -120,7 +120,7 @@ So SHALL every method answering like a `Foo/set`: `jmap_email_submission_set`, `
 - THEN the coroutine completes with an empty `new_state` and `not_created["c1"]` is `NoRecipients`
 
 ### Requirement: A refused vacation update is an error
-`jmap_vacation_response_set` SHALL complete with `NotUpdated(JmapVacationResponseSetItemError)` when the response names the singleton under `notUpdated` (RFC 8620 §5.3), the update having one target and a success echoing nothing being otherwise indistinguishable from a refusal. The item error SHALL model `invalidProperties` and `invalidPatch` and keep any other type as `Other`, as every per-object SetError enum does. `JmapClient::vacation_response_set` SHALL return it as `VacationResponseSet(NotUpdated(..))`.
+`jmap_vacation_response_set` SHALL complete with `NotUpdated(JmapVacationResponseSetItemError)` when the response names the singleton under `notUpdated` (RFC 8620 §5.3), the update having one target and a success echoing nothing being otherwise indistinguishable from a refusal. The item error SHALL model `invalidProperties` and `invalidPatch` and keep any other type as `Other`, as every per-object SetError enum does. `JmapRun::jmap_vacation_response_set` SHALL return it as `VacationResponseSet(NotUpdated(..))`.
 
 #### Scenario: A date the server refuses
 - GIVEN an update whose `toDate` the server does not accept
@@ -185,12 +185,12 @@ Every coroutine chaining a `Foo/query` into a back-referenced `Foo/get` (`jmap_m
 
 #### Scenario: A server sending only pings
 - GIVEN a subscription whose server sends a ping every 100 ms and no StateChange
-- WHEN the std client calls `event_source_next`
+- WHEN `JmapRun::jmap_event_source_next` runs
 - THEN it returns `Ping` at the first ping, for the caller to check its stop condition
 
 #### Scenario: A source given up unclosed
-- GIVEN a source `JmapClientStd::event_source_open` gave, dropped without `event_source_close`
-- WHEN the client runs its next request
+- GIVEN a source `JmapRun::jmap_event_source_open` gave, dropped without `jmap_event_source_close`
+- WHEN the state runs its next command
 - THEN it closes the stream first, and with it the connection
 
 #### Scenario: A host following another origin

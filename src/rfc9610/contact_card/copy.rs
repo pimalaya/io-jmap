@@ -9,7 +9,7 @@
 //! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc9610::contact_card::copy::JmapContactCardCopyArgs,
 //! };
 //! use secrecy::SecretString;
@@ -17,15 +17,22 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //!
 //! let copy = JmapContactCardCopyArgs {
 //!     id: "k1".into(),
 //!     address_book_ids: BTreeMap::from([("b1".into(), true)]),
 //! };
 //! let cards = BTreeMap::from([("c1".into(), copy)]);
-//! let out = client.contact_card_copy("a0", cards).unwrap();
+//! let out = app.jmap_contact_card_copy(&mut state, "a0", cards).unwrap();
 //!
 //! println!("{} cards copied", out.created.len());
 //! ```

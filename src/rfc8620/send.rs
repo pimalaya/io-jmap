@@ -11,7 +11,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc8620::request::JmapBatch,
 //! };
 //! use secrecy::SecretString;
@@ -20,13 +20,20 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //!
 //! let mut batch = JmapBatch::new();
 //! batch.add("Email/get", json!({ "accountId": "a1", "ids": null }));
 //! let request = batch.into_request(vec!["urn:ietf:params:jmap:core".into()]);
-//! let response = client.raw(request).unwrap();
+//! let response = app.jmap_raw(&mut state, request).unwrap();
 //!
 //! println!("{:?}", response.method_responses);
 //! ```

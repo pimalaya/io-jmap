@@ -7,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc9610::contact_card::get::JmapContactCardGetOptions,
 //! };
 //! use secrecy::SecretString;
@@ -15,10 +15,17 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
-//! let out = client
-//!     .contact_card_get(JmapContactCardGetOptions::default())
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let out = app
+//!     .jmap_contact_card_get(&mut state, JmapContactCardGetOptions::default())
 //!     .unwrap();
 //!
 //! println!("{} cards", out.cards.len());

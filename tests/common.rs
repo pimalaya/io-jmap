@@ -2,9 +2,10 @@
 //!
 //! Shared helpers for provider integration tests.
 //!
-//! Each test drives the std client against a live JMAP server. Call
-//! [`run_jmap`] for plain HTTP (e.g. a local Stalwart instance) or
-//! [`run_jmaps`] for HTTPS (e.g. Fastmail).
+//! Each test runs the commands on a catalogue over io-free-hosts' net
+//! module against a live JMAP server. Call [`run_jmap`] for plain HTTP
+//! (e.g. a local Stalwart instance) or [`run_jmaps`] for HTTPS (e.g.
+//! Fastmail).
 //!
 //! The full test flow exercises:
 //!
@@ -26,18 +27,19 @@
 //!   → MAILBOX SET destroy (cleanup)
 //! ```
 //!
-//! The client keeps one connection per origin: the requests after the
+//! The state keeps one connection per origin: the requests after the
 //! session reuse it, an upload URL on another host gets its own.
 
 #![allow(dead_code)]
 
 use std::{
     collections::BTreeMap,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free_hosts::net::view::NetView;
 use io_jmap::{
-    client::{JmapClient, std::JmapClientStd},
+    client::{JmapClientState, JmapRun},
     rfc8621::{
         email::{get::*, import::*, query::*, set::*},
         mailbox::{get::*, query::*, set::*},
@@ -46,6 +48,11 @@ use io_jmap::{
 };
 use secrecy::SecretString;
 use url::Url;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
 
 /// A shared end-to-end JMAP test flow over plain HTTP.
 pub fn run_jmap(host: &str, port: u16, http_auth: &str, email: &str) {
@@ -71,9 +78,16 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
     let mbox_name = format!("io-jmap-test-{ts}");
     let session_url = Url::parse(session_url).expect("parse session URL");
 
-    let mut client = JmapClientStd::connect(&session_url, token, Default::default())
+    let config = NetView {
+        read_timeout: Some(Duration::from_secs(60)),
+        ..NetView::default()
+    };
+
+    let mut app = App::new(&config);
+    let mut state = JmapClientState::new(token);
+    let session = app
+        .jmap_session_get(&mut state, &session_url)
         .unwrap_or_else(|err| panic!("SESSION GET: {err}"));
-    let session = client.session().expect("session").clone();
 
     let account_id = session.primary_account_id_for("urn:ietf:params:jmap:mail");
     assert!(
@@ -82,8 +96,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
     );
 
     {
-        let JmapMailboxQueryOutput { mailboxes, .. } = client
-            .mailbox_query(JmapMailboxQueryOptions::default())
+        let JmapMailboxQueryOutput { mailboxes, .. } = app
+            .jmap_mailbox_query(&mut state, JmapMailboxQueryOptions::default())
             .unwrap_or_else(|err| panic!("MAILBOX QUERY: {err}"));
 
         assert!(
@@ -111,8 +125,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             created,
             not_created,
             ..
-        } = client
-            .mailbox_set(args)
+        } = app
+            .jmap_mailbox_set(&mut state, args)
             .unwrap_or_else(|err| panic!("MAILBOX SET create: {err}"));
 
         assert!(
@@ -138,8 +152,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             mailboxes,
             not_found,
             ..
-        } = client
-            .mailbox_get(opts)
+        } = app
+            .jmap_mailbox_get(&mut state, opts)
             .unwrap_or_else(|err| panic!("MAILBOX GET: {err}"));
 
         assert!(
@@ -174,8 +188,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             ..Default::default()
         };
 
-        let JmapMailboxSetOutput { not_updated, .. } = client
-            .mailbox_set(args)
+        let JmapMailboxSetOutput { not_updated, .. } = app
+            .jmap_mailbox_set(&mut state, args)
             .unwrap_or_else(|err| panic!("MAILBOX SET rename: {err}"));
 
         assert!(
@@ -190,8 +204,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             ..Default::default()
         };
 
-        let JmapMailboxGetOutput { mailboxes, .. } = client
-            .mailbox_get(opts)
+        let JmapMailboxGetOutput { mailboxes, .. } = app
+            .jmap_mailbox_get(&mut state, opts)
             .unwrap_or_else(|err| panic!("MAILBOX GET after rename: {err}"));
 
         assert_eq!(
@@ -207,8 +221,7 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             .expect("parse upload URL");
         let eml = build_eml(email).into_bytes();
 
-        client
-            .blob_upload(&upload_url, "message/rfc822", eml)
+        app.jmap_blob_upload(&mut state, &upload_url, "message/rfc822", eml)
             .unwrap_or_else(|err| panic!("BLOB UPLOAD: {err}"))
             .blob_id
     };
@@ -227,8 +240,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             },
         );
 
-        let JmapEmailImportOutput { not_created, .. } = client
-            .email_import(emails)
+        let JmapEmailImportOutput { not_created, .. } = app
+            .jmap_email_import(&mut state, emails)
             .unwrap_or_else(|err| panic!("EMAIL IMPORT: {err}"));
 
         assert!(
@@ -247,8 +260,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             ..Default::default()
         };
 
-        let JmapEmailQueryOutput { emails, .. } = client
-            .email_query(opts)
+        let JmapEmailQueryOutput { emails, .. } = app
+            .jmap_email_query(&mut state, opts)
             .unwrap_or_else(|err| panic!("EMAIL QUERY: {err}"));
 
         assert_eq!(emails.len(), 1, "expected exactly one email after import");
@@ -262,8 +275,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
 
         let JmapEmailGetOutput {
             emails, not_found, ..
-        } = client
-            .email_get(ids, JmapEmailGetOptions::default())
+        } = app
+            .jmap_email_get(&mut state, ids, JmapEmailGetOptions::default())
             .unwrap_or_else(|err| panic!("EMAIL GET: {err}"));
 
         assert!(not_found.is_empty(), "EMAIL GET: not_found = {not_found:?}");
@@ -278,8 +291,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         let mut args = JmapEmailSetArgs::default();
         args.set_keyword(&email_id, "$seen");
 
-        let JmapEmailSetOutput { not_updated, .. } = client
-            .email_set(args)
+        let JmapEmailSetOutput { not_updated, .. } = app
+            .jmap_email_set(&mut state, args)
             .unwrap_or_else(|err| panic!("EMAIL SET $seen: {err}"));
 
         assert!(
@@ -292,8 +305,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         let mut args = JmapEmailSetArgs::default();
         args.unset_keyword(&email_id, "$seen");
 
-        let JmapEmailSetOutput { not_updated, .. } = client
-            .email_set(args)
+        let JmapEmailSetOutput { not_updated, .. } = app
+            .jmap_email_set(&mut state, args)
             .unwrap_or_else(|err| panic!("EMAIL SET remove $seen: {err}"));
 
         assert!(
@@ -305,8 +318,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
     {
         let JmapThreadGetOutput {
             threads, not_found, ..
-        } = client
-            .thread_get(vec![thread_id.clone()])
+        } = app
+            .jmap_thread_get(&mut state, vec![thread_id.clone()])
             .unwrap_or_else(|err| panic!("THREAD GET: {err}"));
 
         assert!(
@@ -324,8 +337,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         let mut args = JmapEmailSetArgs::default();
         args.destroy(&email_id);
 
-        let JmapEmailSetOutput { not_destroyed, .. } = client
-            .email_set(args)
+        let JmapEmailSetOutput { not_destroyed, .. } = app
+            .jmap_email_set(&mut state, args)
             .unwrap_or_else(|err| panic!("EMAIL destroy: {err}"));
 
         assert!(
@@ -340,8 +353,8 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             ..Default::default()
         };
 
-        let JmapMailboxSetOutput { not_destroyed, .. } = client
-            .mailbox_set(args)
+        let JmapMailboxSetOutput { not_destroyed, .. } = app
+            .jmap_mailbox_set(&mut state, args)
             .unwrap_or_else(|err| panic!("MAILBOX destroy: {err}"));
 
         assert!(

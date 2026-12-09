@@ -22,8 +22,9 @@
 //! ```rust,no_run
 //! use std::sync::atomic::{AtomicBool, Ordering};
 //!
+//! use io_free_hosts::net::view::NetView;
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc8620::event_source::{
 //!         JmapCloseAfter,
 //!         subscribe::{JmapEventSourceEvent, JmapEventSourceOptions},
@@ -32,18 +33,29 @@
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
+//! io_free::app! {
+//!     net: io_free_hosts::net::std;
+//!     env: io_free_hosts::env::std;
+//! }
+//!
 //! static STOP: AtomicBool = AtomicBool::new(false);
 //!
+//! let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(SecretString::from("Bearer xyz"));
 //! let url: Url = "https://api.example.com/".parse().unwrap();
-//! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//!
 //! let opts = JmapEventSourceOptions::default();
-//! let mut source = client
-//!     .event_source_open(&["Email"], 30, JmapCloseAfter::No, opts)
+//! let close_after = JmapCloseAfter::No;
+//! let mut source = app
+//!     .jmap_event_source_open(&mut state, &["Email"], 30, close_after, opts)
 //!     .unwrap();
 //!
-//! while let Some(event) = client.event_source_next(&mut source).unwrap() {
+//! while let Some(event) = app
+//!     .jmap_event_source_next(&mut state, &mut source)
+//!     .unwrap()
+//! {
 //!     if let JmapEventSourceEvent::Change(frame) = event {
 //!         println!("{:?}", frame.change);
 //!     }
@@ -53,7 +65,7 @@
 //!     }
 //! }
 //!
-//! client.event_source_close(source).unwrap();
+//! app.jmap_event_source_close(&mut state, source).unwrap();
 //! ```
 
 use core::{
@@ -216,11 +228,13 @@ pub enum JmapEventSourceEvent {
 /// the frames parsed so far.
 ///
 /// Its connection stays busy until [`jmap_event_source_close`] closes it,
-/// the server ends the stream, or the client is dropped: a source dropped
-/// unclosed leaves it open, but on [`JmapClientStd`], which closes the
-/// stream of such a source before its next request.
+/// the server ends the stream, or the layer is dropped: a source dropped
+/// unclosed leaves it open, but when opened by [`JmapRun`], whose
+/// [`JmapClientState`] closes the stream of such a source before its next
+/// command.
 ///
-/// [`JmapClientStd`]: crate::client::std::JmapClientStd
+/// [`JmapRun`]: crate::client::JmapRun
+/// [`JmapClientState`]: crate::client::JmapClientState
 #[derive(Debug)]
 #[must_use = "close a source with `jmap_event_source_close`, or its connection stays open"]
 pub struct JmapEventSource {
@@ -282,9 +296,8 @@ impl JmapEventSource {
         self.done.store(true, Ordering::Release);
     }
 
-    /// A watch on this source, for the client that opened it to find it
-    /// dropped before its end.
-    #[cfg(feature = "std")]
+    /// A watch on this source, for the client state that opened it to find
+    /// it dropped before its end.
     pub(crate) fn lease(&self) -> JmapEventSourceLease {
         JmapEventSourceLease {
             stream: self.stream,
@@ -293,9 +306,8 @@ impl JmapEventSource {
     }
 }
 
-/// What a client keeps of a [`JmapEventSource`] it opened: its stream, and
-/// whether it ended, shared with the source.
-#[cfg(feature = "std")]
+/// What a client state keeps of a [`JmapEventSource`] it opened: its
+/// stream, and whether it ended, shared with the source.
 #[derive(Debug)]
 pub(crate) struct JmapEventSourceLease {
     /// The stream the source reads.
@@ -303,7 +315,6 @@ pub(crate) struct JmapEventSourceLease {
     done: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "std")]
 impl JmapEventSourceLease {
     /// Whether the source ended, its stream then closed or read whole.
     pub(crate) fn is_done(&self) -> bool {
@@ -322,7 +333,7 @@ impl JmapEventSourceLease {
 /// `types` filters JMAP data types (empty = all). `ping_seconds` sets the
 /// server heartbeat cadence, each ping handing control back
 /// ([`JmapEventSourceEvent::Ping`]): keep it under the read timeout of the
-/// host, 60 s for the std client. `close_after` picks the lifecycle (see
+/// host's net module. `close_after` picks the lifecycle (see
 /// [`JmapCloseAfter`]).
 pub async fn jmap_event_source_open<V>(
     io: Io<V>,

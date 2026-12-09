@@ -9,7 +9,7 @@ status: current
 What io-jmap puts on the wire: the values it refuses or escapes before they reach a request head or a method call, and what it writes there itself.
 
 ### Requirement: A blob content type stays in its header
-`jmap_blob_upload` SHALL refuse a `content_type` holding a CR, LF or NUL with `InvalidContentType`, before any request is asked, these bytes being invalid in a field value (RFC 9110 §5.5). `JmapClient::blob_upload` SHALL surface it as `BlobUpload(InvalidContentType)`.
+`jmap_blob_upload` SHALL refuse a `content_type` holding a CR, LF or NUL with `InvalidContentType`, before any request is asked, these bytes being invalid in a field value (RFC 9110 §5.5). `JmapRun::jmap_blob_upload` SHALL surface it as `BlobUpload(InvalidContentType)`.
 
 #### Scenario: A content type carrying a header line
 - GIVEN the content type `text/plain\r\nX-Injected: 1`

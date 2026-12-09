@@ -9,7 +9,7 @@
 //! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc8621::email::copy::JmapEmailCopyArgs,
 //! };
 //! use secrecy::SecretString;
@@ -17,8 +17,15 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //! let mut create = BTreeMap::new();
 //! create.insert(
 //!     "c1".to_string(),
@@ -29,7 +36,7 @@
 //!         received_at: None,
 //!     },
 //! );
-//! let out = client.email_copy("from", create).unwrap();
+//! let out = app.jmap_email_copy(&mut state, "from", create).unwrap();
 //!
 //! println!("{} created", out.created.len());
 //! ```

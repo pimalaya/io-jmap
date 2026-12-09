@@ -17,21 +17,27 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, std::JmapClientStd};
+//! use io_jmap::client::{JmapClientState, JmapRun};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
-//! let download_url = client
-//!     .session()
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! let download_url = app
+//!     .jmap_session_get(&mut state, &url)
 //!     .unwrap()
 //!     .resolve_download_url("a1", "b1", "message.eml", "message/rfc822")
 //!     .unwrap();
 //!
-//! let data = client.blob_download(&download_url).unwrap();
+//! let data = app.jmap_blob_download(&mut state, &download_url).unwrap();
 //!
 //! println!("downloaded {} bytes", data.len());
 //! ```

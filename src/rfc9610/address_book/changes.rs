@@ -7,7 +7,7 @@
 //!
 //! ```rust,no_run
 //! use io_jmap::{
-//!     client::{JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc9610::address_book::changes::JmapAddressBookChangesOptions,
 //! };
 //! use secrecy::SecretString;
@@ -15,10 +15,18 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
-//! let out = client
-//!     .address_book_changes("s1", JmapAddressBookChangesOptions::default())
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let opts = JmapAddressBookChangesOptions::default();
+//! let out = app
+//!     .jmap_address_book_changes(&mut state, "s1", opts)
 //!     .unwrap();
 //!
 //! println!("new state {}", out.new_state);

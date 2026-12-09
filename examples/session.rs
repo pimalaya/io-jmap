@@ -1,10 +1,10 @@
 //! # Session example
 //!
-//! Resolve a JMAP session via the std-blocking [`JmapClientStd`].
+//! Resolve a JMAP session through `JmapRun::jmap_session_get`, on a
+//! catalogue over io-free-hosts' net module.
 //!
 //! The example takes its TLS provider from the dev-dependency on
-//! pimalaya-stream (`rustls-ring`): an application enables one on
-//! pimalaya-stream itself.
+//! io-free-hosts (`rustls-ring`): an application picks its own there.
 //!
 //! # Usage
 //!
@@ -16,9 +16,15 @@
 
 use std::env;
 
-use io_jmap::client::{JmapClient, std::JmapClientStd};
+use io_free_hosts::net::view::NetView;
+use io_jmap::client::{JmapClientState, JmapRun};
 use secrecy::SecretString;
 use url::Url;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
 
 fn main() {
     env_logger::init();
@@ -30,8 +36,10 @@ fn main() {
 
     let http_auth = SecretString::from(env::var("JMAP_TOKEN").expect("JMAP_TOKEN env var"));
 
-    let client = JmapClientStd::connect(&url, http_auth, Default::default()).unwrap();
-    let session = client.session().unwrap();
+    let config = NetView::default();
+    let mut app = App::new(&config);
+    let mut state = JmapClientState::new(http_auth);
+    let session = app.jmap_session_get(&mut state, &url).unwrap();
 
     println!("username: {}", session.username);
     println!("api url:  {}", session.api_url);

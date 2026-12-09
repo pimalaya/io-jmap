@@ -6,34 +6,43 @@
 //! # Example
 //!
 //! ```rust,no_run
+//! use io_free::{io::Io, run::Run};
+//! use io_free_hosts::net::view::NetView;
+//! use io_http::coroutine::Http;
 //! use io_jmap::{
-//!     client::{IO, JmapClient, std::JmapClientStd},
+//!     client::{JmapClientState, JmapRun},
 //!     rfc8620::get::{JmapGetOptions, jmap_get},
 //! };
 //! use secrecy::SecretString;
 //! use serde::Deserialize;
 //! use url::Url;
 //!
+//! io_free::app! {
+//!     net: io_free_hosts::net::std;
+//!     env: io_free_hosts::env::std;
+//! }
+//!
 //! #[derive(Deserialize)]
 //! struct Mailbox { id: String, name: String }
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth.clone(), opts).unwrap();
-//! let api_url = client.session().unwrap().api_url.clone();
+//! let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth.clone());
+//! let session = app.jmap_session_get(&mut state, &url).unwrap();
 //!
-//! let out = client
-//!     .run(jmap_get::<_, Mailbox>(
-//!         IO,
-//!         "a1".into(),
-//!         &auth,
-//!         &api_url,
-//!         "Mailbox/get",
-//!         vec!["urn:ietf:params:jmap:mail".into()],
-//!         JmapGetOptions::default(),
-//!     ))
-//!     .unwrap();
+//! let get = jmap_get::<_, Mailbox>(
+//!     Io::<Http>::new(),
+//!     "a1".into(),
+//!     &auth,
+//!     &session.api_url,
+//!     "Mailbox/get",
+//!     vec!["urn:ietf:params:jmap:mail".into()],
+//!     JmapGetOptions::default(),
+//! );
+//!
+//! let out = app.run(|io| state.run(io, get)).unwrap();
 //!
 //! println!("got {} items", out.list.len());
 //! ```

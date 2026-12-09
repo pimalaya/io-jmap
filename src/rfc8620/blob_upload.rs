@@ -10,20 +10,26 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_jmap::client::{JmapClient, std::JmapClientStd};
+//! use io_jmap::client::{JmapClientState, JmapRun};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let opts = Default::default();
-//! let mut client = JmapClientStd::connect(&url, auth, opts).unwrap();
-//! let session = client.session().unwrap();
+//! # use io_free_hosts::net::view::NetView;
+//! # io_free::app! {
+//! #     net: io_free_hosts::net::std;
+//! #     env: io_free_hosts::env::std;
+//! # }
+//! # let config = NetView::default();
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! let session = app.jmap_session_get(&mut state, &url).unwrap();
 //! let upload_url = session.resolve_upload_url("a1").unwrap();
 //! let eml = b"Subject: hi\r\n\r\nhello".to_vec();
 //!
-//! let out = client
-//!     .blob_upload(&upload_url, "message/rfc822", eml)
+//! let out = app
+//!     .jmap_blob_upload(&mut state, &upload_url, "message/rfc822", eml)
 //!     .unwrap();
 //!
 //! println!("uploaded blob {}", out.blob_id);
