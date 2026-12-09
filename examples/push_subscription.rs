@@ -40,7 +40,7 @@
 //!   JMAP_URL=… JMAP_TOKEN=… cargo run --example push_subscription
 //! ```
 
-use std::env;
+use std::{env, sync::Arc};
 
 use io_free_hosts::net::view::NetView;
 use io_jmap::{
@@ -60,6 +60,16 @@ io_free::app! {
     env: io_free_hosts::env::std;
 }
 
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
 fn main() {
     env_logger::init();
 
@@ -70,7 +80,7 @@ fn main() {
 
     let http_auth = SecretString::from(env::var("JMAP_TOKEN").expect("JMAP_TOKEN env var"));
 
-    let config = NetView::default();
+    let config = Config(Arc::new(NetView::default()));
     let mut app = App::new(&config);
     let mut state = JmapClientState::new(http_auth);
     app.jmap_session_get(&mut state, &url).unwrap();

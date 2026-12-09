@@ -28,7 +28,13 @@
 //! #     net: io_free_hosts::net::std;
 //! #     env: io_free_hosts::env::std;
 //! # }
-//! # let config = NetView::default();
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
 //! let mut app = App::new(&config);
 //! let mut state = JmapClientState::new(auth);
 //! let download_url = app

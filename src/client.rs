@@ -14,6 +14,8 @@
 //! and the API URL from the session it keeps.
 //!
 //! ```rust,no_run
+//! use std::sync::Arc;
+//!
 //! use io_free_hosts::net::view::NetView;
 //! use io_jmap::client::{JmapClientState, JmapRun};
 //! use secrecy::SecretString;
@@ -24,7 +26,16 @@
 //!     env: io_free_hosts::env::std;
 //! }
 //!
-//! let config = NetView::default();
+//! /// The application's configuration, sharing its net view.
+//! struct Config(Arc<NetView>);
+//!
+//! impl AsRef<Arc<NetView>> for Config {
+//!     fn as_ref(&self) -> &Arc<NetView> {
+//!         &self.0
+//!     }
+//! }
+//!
+//! let config = Config(Arc::new(NetView::default()));
 //! let mut app = App::new(&config);
 //! let mut state = JmapClientState::new(SecretString::from("Bearer xyz"));
 //!

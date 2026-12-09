@@ -34,6 +34,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -52,6 +53,16 @@ use url::Url;
 io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
 }
 
 /// A shared end-to-end JMAP test flow over plain HTTP.
@@ -78,12 +89,12 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
     let mbox_name = format!("io-jmap-test-{ts}");
     let session_url = Url::parse(session_url).expect("parse session URL");
 
-    let config = NetView {
+    let view = NetView {
         read_timeout: Some(Duration::from_secs(60)),
         ..NetView::default()
     };
 
-    let mut app = App::new(&config);
+    let mut app = App::new(&Config(Arc::new(view)));
     let mut state = JmapClientState::new(token);
     let session = app
         .jmap_session_get(&mut state, &session_url)

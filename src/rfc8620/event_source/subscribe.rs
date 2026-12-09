@@ -20,7 +20,10 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::sync::atomic::{AtomicBool, Ordering};
+//! use std::sync::{
+//!     Arc,
+//!     atomic::{AtomicBool, Ordering},
+//! };
 //!
 //! use io_free_hosts::net::view::NetView;
 //! use io_jmap::{
@@ -40,7 +43,16 @@
 //!
 //! static STOP: AtomicBool = AtomicBool::new(false);
 //!
-//! let config = NetView::default();
+//! /// The application's configuration, sharing its net view.
+//! struct Config(Arc<NetView>);
+//!
+//! impl AsRef<Arc<NetView>> for Config {
+//!     fn as_ref(&self) -> &Arc<NetView> {
+//!         &self.0
+//!     }
+//! }
+//!
+//! let config = Config(Arc::new(NetView::default()));
 //! let mut app = App::new(&config);
 //! let mut state = JmapClientState::new(SecretString::from("Bearer xyz"));
 //! let url: Url = "https://api.example.com/".parse().unwrap();
