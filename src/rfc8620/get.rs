@@ -9,19 +9,19 @@
 //! use std::sync::Arc;
 //!
 //! use io_free::{io::Io, run::Run};
-//! use io_free_hosts::net::view::NetView;
 //! use io_http::coroutine::Http;
 //! use io_jmap::{
 //!     client::{JmapClientState, JmapRun},
 //!     rfc8620::get::{JmapGetOptions, jmap_get},
 //! };
+//! use io_net_std::view::NetView;
 //! use secrecy::SecretString;
 //! use serde::Deserialize;
 //! use url::Url;
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
-//!     env: io_free_hosts::env::std;
+//!     net: io_net_std;
+//!     env: io_env_std;
 //! }
 //!
 //! #[derive(Deserialize)]

@@ -21,14 +21,14 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
-//! use io_free_hosts::net::view::NetView;
 //! use io_jmap::client::{JmapClientState, JmapRun};
+//! use io_net_std::view::NetView;
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
-//!     env: io_free_hosts::env::std;
+//!     net: io_net_std;
+//!     env: io_env_std;
 //! }
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();

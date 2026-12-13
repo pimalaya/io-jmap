@@ -8,14 +8,13 @@ use std::collections::VecDeque;
 
 use io_free::{
     app::{self, Serve, ServeAsync},
-    buffer::HostBuffers,
-    net::{
-        Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo, NetEndpoint},
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
-    slot,
     vocab::Yields,
+};
+use io_net::{
+    Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo, NetEndpoint},
 };
 
 /// The replies to come, and what the module saw.
@@ -105,7 +104,6 @@ impl<V: NetIo> Serve<Net, V> for NetServer {
             }
             NetYield::Close(handle) => {
                 self.log.push(format!("close {}", handle.0));
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             _ => panic!("unexpected network request"),
@@ -123,7 +121,7 @@ impl<V: NetIo> ServeAsync<Net, V> for NetServer {
 pub type Module<'a> = NetServer;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;
 
 fn show(endpoint: &NetEndpoint) -> String {
     match endpoint {

@@ -25,7 +25,6 @@
 //!     atomic::{AtomicBool, Ordering},
 //! };
 //!
-//! use io_free_hosts::net::view::NetView;
 //! use io_jmap::{
 //!     client::{JmapClientState, JmapRun},
 //!     rfc8620::event_source::{
@@ -33,12 +32,13 @@
 //!         subscribe::{JmapEventSourceEvent, JmapEventSourceOptions},
 //!     },
 //! };
+//! use io_net_std::view::NetView;
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
-//!     env: io_free_hosts::env::std;
+//!     net: io_net_std;
+//!     env: io_env_std;
 //! }
 //!
 //! static STOP: AtomicBool = AtomicBool::new(false);

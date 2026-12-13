@@ -2560,13 +2560,13 @@ mod event_source_subscribe {
     #[test]
     fn interrupted_read_fails_and_asks_nothing_more() {
         let interrupted =
-            HttpOutput::StreamRead(Err(HttpSendError::Net(io_free::net::NetError::Interrupted)));
+            HttpOutput::StreamRead(Err(HttpSendError::Net(io_net::NetError::Interrupted)));
         let run = streaming(JMAP_DEFAULT_MAX_FRAME_LEN, &[], Some(interrupted));
 
         assert!(matches!(
             run.output,
             Err(JmapEventSourceError::Send(HttpSendError::Net(
-                io_free::net::NetError::Interrupted
+                io_net::NetError::Interrupted
             )))
         ));
         assert!(!closed(&run));

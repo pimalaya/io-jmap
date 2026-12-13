@@ -1,10 +1,10 @@
 //! # Session example
 //!
 //! Resolve a JMAP session through `JmapRun::jmap_session_get`, on a
-//! catalogue over io-free-hosts' net module.
+//! catalogue over the net module of io-net-std.
 //!
 //! The example takes its TLS provider from the dev-dependency on
-//! io-free-hosts (`rustls-ring`): an application picks its own there.
+//! io-net-std (`rustls-ring`): an application picks its own there.
 //!
 //! # Usage
 //!
@@ -16,14 +16,14 @@
 
 use std::{env, sync::Arc};
 
-use io_free_hosts::net::view::NetView;
 use io_jmap::client::{JmapClientState, JmapRun};
+use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::Url;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The application's configuration: the net view alone, shared with the

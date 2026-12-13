@@ -13,10 +13,10 @@
 //!
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! # use io_free_hosts::net::view::NetView;
+//! # use io_net_std::view::NetView;
 //! # io_free::app! {
-//! #     net: io_free_hosts::net::std;
-//! #     env: io_free_hosts::env::std;
+//! #     net: io_net_std;
+//! #     env: io_env_std;
 //! # }
 //! # struct Config(std::sync::Arc<NetView>);
 //! # impl AsRef<std::sync::Arc<NetView>> for Config {

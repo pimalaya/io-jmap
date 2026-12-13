@@ -11,9 +11,8 @@ pub mod net;
 use core::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
+    buffer::{Handle, HostBuffers, ReadBufferNone, ReadBuffers},
     io::Io,
-    net::{Handle, Net, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -24,6 +23,7 @@ use io_http::{
     layer::{HttpLayer, http_layer},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
+use io_net::{Net, NetAnswer, NetOutput, NetYield};
 
 /// The handle every connection of [`layered`] gets.
 const HANDLE: Handle = Handle(0);
@@ -234,10 +234,7 @@ pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>)
                 written.extend_from_slice(&params.bytes);
                 answer.reply(NetOutput::Write(Ok(())));
             }
-            NetYield::Close(handle) => {
-                answer.buffers().remove(handle);
-                answer.reply(NetOutput::Close(Ok(())));
-            }
+            NetYield::Close(_) => answer.reply(NetOutput::Close(Ok(()))),
             NetYield::Read(params) => {
                 let handle = params.handle;
                 let mut rest = reads.next().copied().unwrap_or_default();

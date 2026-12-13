@@ -15,7 +15,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{io::Io, net::NetError};
+use io_free::io::Io;
 use io_http::{
     coroutine::{Http, HttpSendError},
     rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
@@ -47,6 +47,7 @@ use io_jmap::{
         vacation_response::set::JmapVacationResponseSetError,
     },
 };
+use io_net::NetError;
 use secrecy::SecretString;
 use url::Url;
 

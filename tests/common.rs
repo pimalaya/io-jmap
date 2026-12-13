@@ -2,8 +2,8 @@
 //!
 //! Shared helpers for provider integration tests.
 //!
-//! Each test runs the commands on a catalogue over io-free-hosts' net
-//! module against a live JMAP server. Call [`run_jmap`] for plain HTTP
+//! Each test runs the commands on a catalogue over the net module of
+//! io-net-std against a live JMAP server. Call [`run_jmap`] for plain HTTP
 //! (e.g. a local Stalwart instance) or [`run_jmaps`] for HTTPS (e.g.
 //! Fastmail).
 //!
@@ -38,7 +38,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use io_free_hosts::net::view::NetView;
 use io_jmap::{
     client::{JmapClientState, JmapRun},
     rfc8621::{
@@ -47,12 +46,13 @@ use io_jmap::{
         thread::get::*,
     },
 };
+use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::Url;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 /// The application's configuration: the net view alone, shared with the

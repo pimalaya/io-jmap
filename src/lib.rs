@@ -10,7 +10,7 @@
 //! request and the network profile it connects with go up, an owned
 //! response comes back); the Event Source asks the streaming requests
 //! (`HttpStreamOpen`, `HttpStreamRead`, `HttpStreamClose`). Who answers
-//! them is the application's choice: io-http's layer over io-free's
+//! them is the application's choice: io-http's layer over io-net's
 //! network requests, one connection per origin, or an HTTP stack of its
 //! own. [`JmapRun`] runs every method on an application's `app!`
 //! catalogue through that layer, as one command each.
@@ -86,9 +86,9 @@
 //! the URLs it shows redacted, and so are the `ical` and `vcard`
 //! conversions under their own feature. `client`, on by default, adds the
 //! coroutines, the `Foo/set` patches built from a conversion, the
-//! extension traits and their state, and io-free, io-http's `client`
-//! feature, log and secrecy. The crate builds no host and picks no TLS
-//! provider: the application's catalogue does.
+//! extension traits and their state, and io-free, io-net, io-http's
+//! `client` feature, log and secrecy. The crate builds no host and picks
+//! no TLS provider: the application's catalogue does.
 //!
 //! ## Layout: one folder per RFC
 //!
