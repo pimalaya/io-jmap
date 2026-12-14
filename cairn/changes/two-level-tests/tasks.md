@@ -46,13 +46,13 @@ Carried out on 2026-12-14 under rulings 1 to 11 of io-free cairn/changes/family-
 | `blob_download::request_host_keeps_the_port` | io-http | tests/messages.rs `host_keeps_non_default_port` |
 | `event_source_subscribe::request_host_keeps_the_port` | io-http | tests/messages.rs `host_keeps_non_default_port` |
 | `event_source_subscribe::authorization_with_cr_lf_returns_invalid_request` | io-http | tests/layer.rs `invalid_request_opens_no_connection` |
-| `event_source_subscribe::streaming_head_leftover_is_chunk_decoded` | io-http | tests/layer.rs `stream_reads_the_body_in_pieces_then_keeps_the_connection` |
+| `event_source_subscribe::streaming_head_leftover_is_chunk_decoded` | io-http | tests/sse.rs `reading_gives_the_event_then_nothing`, `reading_goes_on_across_body_pieces` (head and chunked body in one read, streamed through the layer); tests/alloc.rs `streamed_body_never_held_whole` (chunked case, the first read carrying the head and the chunk size). All three fail when the bytes past the head skip the chunk decoder (mutation run 2026-12-14) |
 | `event_source_subscribe::chunk_over_a_mebibyte_streams_in_pieces` | io-http, io-jmap | io-http tests/rfc9112.rs `chunk_larger_than_a_read_comes_in_pieces`; tests/rfc8620.rs `event_source_subscribe::chunk_of_small_frames_over_max_frame_len_streams_every_frame` |
 | client `session_get_follows_a_same_origin_redirect` | io-jmap, io-http | tests/rfc8620.rs `session_get::same_origin_redirect_is_followed_with_the_credential`; io-http tests/layer.rs `redirect_followed_as_proposed_through_the_layer` |
 | client `session_get_refuses_a_cross_origin_redirect` | io-jmap, io-http | tests/rfc8620.rs `session_get::redirect_yields_redirect`; io-http tests/layer.rs `redirect_decide_answered_with_the_proposal` |
-| client `session_get_follows_a_redirect_closing_the_connection` | io-http | tests/layer.rs `send_reopens_a_connection_the_server_refused_to_keep` |
+| client `session_get_follows_a_redirect_closing_the_connection` | io-http | src/layer.rs `keep_keeps_one_connection_per_origin_while_the_server_allows_it` |
 | client `session_get_stops_after_five_redirects` | io-jmap | tests/rfc8620.rs `session_get::sixth_redirect_is_refused` |
-| client `requests_share_one_connection_per_origin` | io-http, io-jmap | tests/layer.rs `send_keeps_one_connection_per_origin_and_profile`, `send_reuses_the_connection_of_its_origin`; the Fastmail live flow (its upload host) |
+| client `requests_share_one_connection_per_origin` | io-http, io-jmap | src/layer.rs `take_idle_lends_the_connection_of_its_origin_only`, `probe_verdict_finds_alive_only_what_is_silent`, `origin_tells_scheme_host_port_and_profile_apart`; tests/layer.rs `reuse_probe_asks_a_zero_timeout`; the Fastmail live flow (its upload host) |
 | client `blob_download_follows_a_redirect_on_its_origin_only` | io-jmap, io-http | tests/rfc8620.rs `blob_download::same_origin_redirect_is_followed_with_the_credential`, `blob_download::redirect_yields_redirect`; io-http tests/layer.rs `redirect_followed_as_proposed_through_the_layer` |
 | client `pings_hand_control_back` | io-jmap | tests/rfc8620.rs `event_source_subscribe::ping_hands_control_back` |
 
