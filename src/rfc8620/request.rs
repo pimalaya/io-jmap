@@ -85,3 +85,19 @@ impl JmapBatch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::rfc8620::request::*;
+
+    #[test]
+    fn batch_assigns_sequential_ids() {
+        let mut batch = JmapBatch::new();
+        let a = batch.add("A", json!({}));
+        let b = batch.add("B", json!({}));
+        assert_eq!(a, "c0");
+        assert_eq!(b, "c1");
+    }
+}

@@ -160,3 +160,103 @@ pub struct JmapAccountInfo {
     /// Account-level capability objects, keyed by capability URN.
     pub account_capabilities: BTreeMap<String, Value>,
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use crate::rfc8620::session::*;
+    use serde_json::{Value, json};
+
+    fn session(capabilities: Value) -> JmapSession {
+        serde_json::from_value(json!({
+            "username": "",
+            "accounts": {},
+            "primaryAccounts": {},
+            "capabilities": capabilities,
+            "apiUrl": "https://api.example.com/jmap/",
+            "downloadUrl": "https://api.example.com/d/{accountId}/{blobId}/{name}?accept={type}",
+            "uploadUrl": "https://api.example.com/u/{accountId}/",
+            "eventSourceUrl": "",
+            "state": "s1",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn account_for_wants_a_named_non_empty_account() {
+        let mut session = session(json!({}));
+        let missing = JmapSessionAccountError("mail".into());
+        assert_eq!(session.account_for("mail"), Err(missing.clone()));
+
+        session.primary_accounts.insert("mail".into(), "".into());
+        assert_eq!(session.account_for("mail"), Err(missing));
+
+        session.primary_accounts.insert("mail".into(), "a1".into());
+        assert_eq!(session.account_for("mail"), Ok("a1"));
+    }
+
+    #[test]
+    fn core_limits_read_from_the_capability() {
+        let session = session(json!({
+            "urn:ietf:params:jmap:core": {
+                "maxSizeUpload": 50000000,
+                "maxObjectsInGet": 1000,
+                "collationAlgorithms": ["i;ascii-casemap"],
+            },
+        }));
+
+        let core = session.core_capability();
+
+        assert_eq!(core.max_size_upload, Some(50_000_000));
+        assert_eq!(core.max_objects_in_get, Some(1000));
+        assert_eq!(core.max_objects_in_set, None);
+        assert_eq!(core.collation_algorithms, ["i;ascii-casemap"]);
+    }
+
+    #[test]
+    fn no_core_capability_reads_as_no_limit() {
+        let core = session(json!({})).core_capability();
+
+        assert_eq!(core.max_objects_in_get, None);
+        assert!(core.collation_algorithms.is_empty());
+    }
+
+    #[test]
+    fn templates_leave_no_variable_and_encode_ids() {
+        let session = session(json!({}));
+
+        let upload = session.resolve_upload_url("u42").unwrap();
+        let download = session
+            .resolve_download_url("u42", "a/b c", "message.eml", "message/rfc822")
+            .unwrap();
+
+        assert_eq!(upload.as_str(), "https://api.example.com/u/u42/");
+        assert_eq!(
+            download.as_str(),
+            "https://api.example.com/d/u42/a%2Fb%20c/message.eml?accept=message%2Frfc822"
+        );
+    }
+
+    /// The URLs a server hands out may carry a token in their userinfo or
+    /// query, which the debug output of a session leaves out.
+    #[test]
+    fn debug_keeps_no_url_secret() {
+        let secret = "https://alice:hunter2@api.example.com/jmap/?token=s3cr3t";
+        let mut session = session(json!({}));
+        session.api_url = secret.parse().unwrap();
+        session.download_url = secret.into();
+        session.upload_url = secret.into();
+        session.event_source_url = secret.into();
+
+        let debug = format!("{session:?}");
+
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+
+        if cfg!(feature = "client") {
+            let shown = "https://[REDACTED]@api.example.com/jmap/?token=[REDACTED]";
+            assert!(debug.contains(shown), "{debug}");
+        }
+    }
+}

@@ -42,6 +42,7 @@
 
 use std::{env, sync::Arc};
 
+use io_free::app;
 use io_jmap::{
     client::{JmapClientState, JmapRun},
     rfc8620::push_subscription::{
@@ -55,7 +56,7 @@ use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::Url;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }

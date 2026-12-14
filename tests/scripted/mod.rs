@@ -2,17 +2,14 @@
 //!
 //! Runs a coroutine with no socket: each HTTP request it asks is answered with
 //! the next canned reply, of the same kind, and kept for the test to look at.
-//! [`net`] stands in for the servers in a test catalogue.
+//! The one hand driver of the crate's tests, shared by the test binaries.
 
 #![allow(dead_code)]
-
-pub mod net;
 
 use core::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{Handle, HostBuffers, ReadBufferNone, ReadBuffers},
-    io::Io,
+    buffer::ReadBufferNone,
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -20,13 +17,8 @@ use io_http::{
         Http, HttpOutput, HttpRedirectDecideParams, HttpRedirectDecision, HttpSendError,
         HttpStream, HttpStreamHead, HttpYield,
     },
-    layer::{HttpLayer, http_layer},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
-use io_net::{Net, NetAnswer, NetOutput, NetYield};
-
-/// The handle every connection of [`layered`] gets.
-const HANDLE: Handle = Handle(0);
 
 /// What a scripted run gave.
 pub struct Run<T> {
@@ -203,61 +195,6 @@ pub fn piece(bytes: Option<&[u8]>) -> HttpOutput<'static> {
 /// A reply to `HttpStreamClose`.
 pub fn close() -> HttpOutput<'static> {
     HttpOutput::StreamClose(Ok(()))
-}
-
-/// Runs `coroutine` inside io-http's layer, over a network host handing
-/// the canned `reads` in order, then the end of the stream; gives the
-/// output and the bytes written.
-///
-/// Every connection gets the same handle, and the layer probes no idle
-/// connection, so the reads go to whichever exchange asks next.
-pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>) {
-    let inner = pin!(coroutine);
-    let mut layer = HttpLayer::default();
-    layer.probe = false;
-    let outer = pin!(http_layer(Io::<Net>::new(), inner, &mut layer));
-    let mut buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
-    let mut pump = Pump::<Net, _, _>::new(outer, &mut buffers);
-    let mut reads = reads.iter();
-    let mut written = Vec::new();
-
-    let output = loop {
-        let (request, mut answer) = match pump.resume() {
-            PumpState::Yielded { request, answer } => (request, answer),
-            PumpState::Complete(output) => break output,
-        };
-
-        match request {
-            NetYield::Connect(_) => answer.reply(NetOutput::Connect(Ok(HANDLE))),
-            NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
-            NetYield::Write(params) => {
-                written.extend_from_slice(&params.bytes);
-                answer.reply(NetOutput::Write(Ok(())));
-            }
-            NetYield::Close(_) => answer.reply(NetOutput::Close(Ok(()))),
-            NetYield::Read(params) => {
-                let handle = params.handle;
-                let mut rest = reads.next().copied().unwrap_or_default();
-
-                loop {
-                    let spare = answer.spare(handle).expect("read buffer full");
-                    let n = spare.len().min(rest.len());
-                    spare[..n].copy_from_slice(&rest[..n]);
-                    rest = &rest[n..];
-
-                    if rest.is_empty() {
-                        answer.filled(handle, n);
-                        break;
-                    }
-
-                    answer.buffers().filled(handle, n);
-                }
-            }
-            _ => panic!("unexpected network request"),
-        }
-    };
-
-    (output, written)
 }
 
 /// Runs `coroutine` answering its one request with `reply`; gives the

@@ -18,7 +18,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -347,4 +348,48 @@ struct MailboxSetRequest {
     account_id: String,
     #[serde(flatten)]
     args: JmapMailboxSetArgs,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use serde_json::{from_value, json};
+
+    use crate::rfc8621::mailbox::set::*;
+
+    #[test]
+    fn the_standard_set_errors_are_typed() {
+        for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
+            let error = json!({"type": name, "description": "d"});
+            let refused: JmapMailboxSetItemError = from_value(error).unwrap();
+            assert!(
+                !matches!(refused, JmapMailboxSetItemError::Other { .. }),
+                "{name}"
+            );
+            assert_eq!(refused.to_string(), format!("JMAP {name}: d"));
+        }
+    }
+
+    #[test]
+    fn mailbox_update_clears_a_nullable_property() {
+        let patch = JmapMailboxUpdate {
+            parent_id: Some(None),
+            role: Some(None),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "parentId": null, "role": null })
+        );
+
+        let patch = JmapMailboxUpdate {
+            parent_id: Some(Some("m1".to_string())),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "parentId": "m1" })
+        );
+    }
 }

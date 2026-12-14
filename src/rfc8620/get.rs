@@ -8,7 +8,7 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
-//! use io_free::{io::Io, run::Run};
+//! use io_free::{app, io::Io, run::Run};
 //! use io_http::coroutine::Http;
 //! use io_jmap::{
 //!     client::{JmapClientState, JmapRun},
@@ -19,7 +19,7 @@
 //! use serde::Deserialize;
 //! use url::Url;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }

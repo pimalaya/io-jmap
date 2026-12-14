@@ -238,3 +238,26 @@ pub(crate) struct SetResponse<T, E = serde_json::Value> {
 pub(crate) fn pointer(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{from_value, json};
+
+    use crate::{
+        calendars::{calendar::JmapCalendar, calendar_event::JmapCalendarEvent},
+        rfc8621::{email::JmapEmail, mailbox::JmapMailbox},
+        rfc9610::{address_book::JmapAddressBook, contact_card::JmapContactCard},
+    };
+
+    #[test]
+    fn every_set_type_reads_a_created_entry_holding_its_id_alone() {
+        let entry = json!({ "id": "x" });
+
+        from_value::<JmapMailbox>(entry.clone()).unwrap();
+        from_value::<JmapEmail>(entry.clone()).unwrap();
+        from_value::<JmapCalendar>(entry.clone()).unwrap();
+        from_value::<JmapCalendarEvent>(entry.clone()).unwrap();
+        from_value::<JmapAddressBook>(entry.clone()).unwrap();
+        from_value::<JmapContactCard>(entry).unwrap();
+    }
+}

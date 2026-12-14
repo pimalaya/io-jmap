@@ -24,7 +24,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -199,5 +200,26 @@ fn jmap_blob_redirect(redirect: &HttpRedirect) -> HttpRedirectDecision {
         HttpRedirectDecision::FollowWithAuth
     } else {
         HttpRedirectDecision::Stop
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use crate::rfc8620::blob_download::*;
+
+    #[test]
+    fn redirect_error_keeps_no_userinfo_nor_query() {
+        let location = "https://alice:hunter2@cdn.example.com/blob?token=s3cr3t";
+        let err = JmapBlobDownloadError::UnexpectedRedirect(location.parse().unwrap());
+        let message = err.to_string();
+
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
+
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
     }
 }

@@ -8,190 +8,8 @@ extern crate alloc;
 
 mod scripted;
 
-use io_free::io::Io;
-use io_http::coroutine::{Http, HttpOutput};
-use io_jmap::rfc8620::{
-    session::JmapSession,
-    session_get::{JmapSessionGetError, jmap_session_get},
-};
-use secrecy::SecretString;
-use url::Url;
-
-use crate::scripted::*;
-
-const IO: Io<Http> = Io::new();
-
-const SESSION_JSON: &[u8] = br#"{
-  "username": "user@example.com",
-  "accounts": {
-    "acc1": {
-      "name": "Test Account",
-      "isPersonal": true,
-      "isReadOnly": false,
-      "accountCapabilities": {}
-    }
-  },
-  "primaryAccounts": {
-    "urn:ietf:params:jmap:mail": "acc1"
-  },
-  "capabilities": {
-    "urn:ietf:params:jmap:core": {},
-    "urn:ietf:params:jmap:mail": {}
-  },
-  "apiUrl": "https://example.com/jmap/api/",
-  "downloadUrl": "https://example.com/jmap/download/{accountId}/{blobId}/{name}?accept={type}",
-  "uploadUrl": "https://example.com/jmap/upload/{accountId}/",
-  "eventSourceUrl": "https://example.com/jmap/eventsource/?types={types}&closeafter={closeafter}&ping={ping}",
-  "state": "s1"
-}"#;
-
-fn run_session_get(reply: HttpOutput<'static>) -> Result<JmapSession, JmapSessionGetError> {
-    let token = SecretString::from("Bearer test-token");
-    let url = Url::parse("http://example.com/jmap/session/").unwrap();
-    run(jmap_session_get(IO, &token, &url), reply)
-}
-
-#[test]
-fn session_get_200() {
-    let session = run_session_get(send(200, SESSION_JSON)).unwrap();
-
-    assert_eq!(session.username, "user@example.com");
-    assert_eq!(
-        session.primary_account_id_for("urn:ietf:params:jmap:mail"),
-        "acc1"
-    );
-}
-
-#[test]
-fn session_get_401() {
-    let err = run_session_get(send(401, b"{}")).unwrap_err();
-    assert!(err.to_string().contains("401"));
-}
-
-#[test]
-fn session_get_invalid_json() {
-    let err = run_session_get(send(200, b"not-json")).unwrap_err();
-    assert!(matches!(err, JmapSessionGetError::ParseSession(_)));
-}
-
-/// A redirect to another origin is not followed: the credential would go
-/// there.
-#[test]
-fn session_get_redirect() {
-    let location = "http://api.example.com/jmap/session/";
-    let reply = send_with(301, &[("Location", location)]);
-
-    match run_session_get(reply) {
-        Err(JmapSessionGetError::UnexpectedRedirect(url)) => {
-            assert_eq!(url.as_str(), location);
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-mod session {
-    use alloc::format;
-
-    use io_jmap::rfc8620::session::*;
-    use serde_json::{Value, json};
-
-    fn session(capabilities: Value) -> JmapSession {
-        serde_json::from_value(json!({
-            "username": "",
-            "accounts": {},
-            "primaryAccounts": {},
-            "capabilities": capabilities,
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "https://api.example.com/d/{accountId}/{blobId}/{name}?accept={type}",
-            "uploadUrl": "https://api.example.com/u/{accountId}/",
-            "eventSourceUrl": "",
-            "state": "s1",
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn account_for_wants_a_named_non_empty_account() {
-        let mut session = session(json!({}));
-        let missing = JmapSessionAccountError("mail".into());
-        assert_eq!(session.account_for("mail"), Err(missing.clone()));
-
-        session.primary_accounts.insert("mail".into(), "".into());
-        assert_eq!(session.account_for("mail"), Err(missing));
-
-        session.primary_accounts.insert("mail".into(), "a1".into());
-        assert_eq!(session.account_for("mail"), Ok("a1"));
-    }
-
-    #[test]
-    fn core_limits_read_from_the_capability() {
-        let session = session(json!({
-            "urn:ietf:params:jmap:core": {
-                "maxSizeUpload": 50000000,
-                "maxObjectsInGet": 1000,
-                "collationAlgorithms": ["i;ascii-casemap"],
-            },
-        }));
-
-        let core = session.core_capability();
-
-        assert_eq!(core.max_size_upload, Some(50_000_000));
-        assert_eq!(core.max_objects_in_get, Some(1000));
-        assert_eq!(core.max_objects_in_set, None);
-        assert_eq!(core.collation_algorithms, ["i;ascii-casemap"]);
-    }
-
-    #[test]
-    fn no_core_capability_reads_as_no_limit() {
-        let core = session(json!({})).core_capability();
-
-        assert_eq!(core.max_objects_in_get, None);
-        assert!(core.collation_algorithms.is_empty());
-    }
-
-    #[test]
-    fn templates_leave_no_variable_and_encode_ids() {
-        let session = session(json!({}));
-
-        let upload = session.resolve_upload_url("u42").unwrap();
-        let download = session
-            .resolve_download_url("u42", "a/b c", "message.eml", "message/rfc822")
-            .unwrap();
-
-        assert_eq!(upload.as_str(), "https://api.example.com/u/u42/");
-        assert_eq!(
-            download.as_str(),
-            "https://api.example.com/d/u42/a%2Fb%20c/message.eml?accept=message%2Frfc822"
-        );
-    }
-
-    /// The URLs a server hands out may carry a token in their userinfo or
-    /// query, which the debug output of a session leaves out.
-    #[test]
-    fn debug_keeps_no_url_secret() {
-        let secret = "https://alice:hunter2@api.example.com/jmap/?token=s3cr3t";
-        let mut session = session(json!({}));
-        session.api_url = secret.parse().unwrap();
-        session.download_url = secret.into();
-        session.upload_url = secret.into();
-        session.event_source_url = secret.into();
-
-        let debug = format!("{session:?}");
-
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        let shown = "https://[REDACTED]@api.example.com/jmap/?token=[REDACTED]";
-        assert!(debug.contains(shown), "{debug}");
-    }
-}
-
 mod session_get {
-    use alloc::{
-        format,
-        string::{String, ToString},
-        vec,
-        vec::Vec,
-    };
+    use alloc::{format, string::String, vec, vec::Vec};
 
     use io_free::io::Io;
     use io_http::{
@@ -287,14 +105,6 @@ mod session_get {
     }
 
     #[test]
-    fn request_host_keeps_the_port() {
-        let url = "https://api.example.com:8443/".parse().unwrap();
-        let run = session_get(&url, vec![ok(session_json())]);
-        let req = run.wire().to_ascii_lowercase();
-        assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
-    }
-
-    #[test]
     fn same_origin_redirect_is_followed_with_the_credential() {
         let replies = vec![redirect("/jmap/session"), ok(session_json())];
         let run = session_get(&make_url(), replies);
@@ -329,29 +139,6 @@ mod session_get {
         assert_eq!(run.requests().len(), 6);
     }
 
-    /// The redirect not followed keeps the userinfo of the URL it came
-    /// from, which the message leaves out, with the query.
-    #[test]
-    fn redirect_error_keeps_no_userinfo() {
-        let url = "https://alice:hunter2@api.example.com/".parse().unwrap();
-        let replies = (0..6)
-            .map(|_| redirect("/jmap/session?token=s3cr3t"))
-            .collect();
-        let err = session_get(&url, replies).output.unwrap_err();
-        let message = err.to_string();
-
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("s3cr3t"), "{message}");
-
-        let debug = format!("{err:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(
-            matches!(&err, JmapSessionGetError::UnexpectedRedirect(url) if url.password() == Some("hunter2")),
-            "{err:?}"
-        );
-    }
-
     /// The authorization header values `run` sent, one per request.
     fn auths(run: &Run<Result<JmapSession, JmapSessionGetError>>) -> Vec<Option<String>> {
         let requests = run.requests();
@@ -363,24 +150,6 @@ mod session_get {
             auth.map(|(_, value)| value.clone())
         });
         auths.collect()
-    }
-
-    #[test]
-    fn redirects_ask_the_host_proposing_by_origin() {
-        let replies = vec![redirect("/jmap/session"), ok(session_json())];
-        let run = session_get(&make_url(), replies);
-        let decides = run.decides();
-        assert_eq!(decides.len(), 1);
-        assert!(decides[0].same_origin);
-        assert_eq!(decides[0].proposed, HttpRedirectDecision::FollowWithAuth);
-
-        let location = "https://www.example.com/.well-known/jmap";
-        let run = session_get(&make_url(), vec![redirect(location)]);
-        let decides = run.decides();
-        assert_eq!(decides.len(), 1);
-        assert!(!decides[0].same_origin);
-        assert_eq!(decides[0].proposed, HttpRedirectDecision::Stop);
-        assert_eq!(decides[0].to.as_str(), location);
     }
 
     #[test]
@@ -485,39 +254,6 @@ mod session_get {
         assert_eq!(run.decides().len(), 5);
     }
 
-    /// io-http's layer replies what the coroutine proposed: a same-origin
-    /// redirect is followed, another is not, as before the decision.
-    #[test]
-    fn layer_answers_the_decision_with_the_proposal() {
-        let auth = SecretString::from("Bearer test");
-        let body = session_json();
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-        let success = [head.as_bytes(), body].concat();
-
-        let same = b"HTTP/1.1 301 Moved\r\nLocation: /jmap/session\r\nContent-Length: 0\r\n\r\n";
-        let url = make_url();
-        let coroutine = jmap_session_get(IO, &auth, &url);
-        let (output, written) = layered(coroutine, &[same, &success]);
-        assert_eq!(output.unwrap().username, "alice");
-        let written = String::from_utf8(written).unwrap();
-        assert!(
-            written.contains("GET /jmap/session HTTP/1.1\r\n"),
-            "{written}"
-        );
-
-        let other = b"HTTP/1.1 302 Found\r\nLocation: https://www.example.com/.well-known/jmap\r\nContent-Length: 0\r\n\r\n";
-        let url = make_url();
-        let coroutine = jmap_session_get(IO, &auth, &url);
-        let (output, written) = layered(coroutine, &[other]);
-        assert!(matches!(
-            output,
-            Err(JmapSessionGetError::UnexpectedRedirect(url))
-                if url.host_str() == Some("www.example.com")
-        ));
-        let written = String::from_utf8(written).unwrap();
-        assert_eq!(written.matches("GET ").count(), 1, "{written}");
-    }
-
     /// A session fetched over https naming an `http` URL for the API,
     /// the downloads, the uploads or the event source is refused: the
     /// credential would go to it in clear.
@@ -555,14 +291,6 @@ mod session_get {
         let run = session_get(&url, vec![ok(session.as_bytes())]);
         let session = run.output.unwrap();
         assert_eq!(session.api_url.scheme(), "http");
-    }
-
-    /// The refusal shows the URL without its query values.
-    #[test]
-    fn insecure_url_error_keeps_no_query() {
-        let err = JmapSessionGetError::InsecureUrl("http://a.example/?token=s3cr3t".into());
-        assert!(!err.to_string().contains("s3cr3t"), "{err}");
-        assert!(!format!("{err:?}").contains("s3cr3t"), "{err:?}");
     }
 }
 
@@ -685,24 +413,6 @@ mod send {
     }
 
     #[test]
-    fn redirect_error_keeps_no_userinfo_nor_query() {
-        let location = "https://alice:hunter2@other.example.com/jmap/?token=s3cr3t";
-        let err = run(send_with(301, &[("Location", location)])).unwrap_err();
-        let message = err.to_string();
-
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("s3cr3t"), "{message}");
-
-        let debug = alloc::format!("{err:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(
-            matches!(&err, JmapSendError::UnexpectedRedirect(url) if url.as_str() == location),
-            "{err:?}"
-        );
-    }
-
-    #[test]
     fn invalid_json_returns_parse_error() {
         let err = run(ok(b"{not json")).unwrap_err();
         assert!(matches!(err, JmapSendError::ParseResponse(_)));
@@ -714,138 +424,6 @@ mod send {
         assert!(matches!(
             err,
             JmapSendError::Send(HttpSendError::Send(Http11SendError::Eof))
-        ));
-    }
-
-    #[test]
-    fn request_host_keeps_the_port() {
-        let url = "https://api.example.com:8443/jmap/".parse().unwrap();
-        let (auth, request) = (make_auth(), make_request());
-        let run = script(
-            jmap_send(IO, &auth, &url, &request),
-            vec![ok(make_response_body())],
-        );
-        let req = run.wire().to_ascii_lowercase();
-        assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
-    }
-
-    #[test]
-    fn batch_assigns_sequential_ids() {
-        let mut batch = JmapBatch::new();
-        let a = batch.add("A", serde_json::json!({}));
-        let b = batch.add("B", serde_json::json!({}));
-        assert_eq!(a, "c0");
-        assert_eq!(b, "c1");
-    }
-}
-
-mod error {
-    use alloc::string::ToString;
-
-    use io_jmap::rfc8620::error::JmapMethodError;
-
-    #[test]
-    fn an_unmodelled_type_keeps_what_the_server_said() {
-        let err: JmapMethodError = serde_json::from_value(serde_json::json!({
-            "type": "fromAccountNotFound",
-            "description": "Not a valid accountId",
-        }))
-        .unwrap();
-
-        assert_eq!(
-            err.to_string(),
-            "JMAP fromAccountNotFound: Not a valid accountId"
-        );
-    }
-
-    #[test]
-    fn invalid_arguments_name_the_arguments() {
-        let err: JmapMethodError = serde_json::from_value(serde_json::json!({
-            "type": "invalidArguments",
-            "arguments": ["filter/inMailbox"],
-        }))
-        .unwrap();
-
-        assert_eq!(err.to_string(), "JMAP invalidArguments [filter/inMailbox]");
-    }
-}
-
-mod filter {
-    use alloc::{string::String, vec};
-
-    use io_jmap::rfc8620::filter::*;
-    use serde::{Deserialize, Serialize};
-    use serde_json::json;
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    struct Cond {
-        from: Option<String>,
-    }
-
-    #[test]
-    fn condition_serializes_flat() {
-        let f: JmapFilter<Cond> = JmapFilter::Condition(Cond {
-            from: Some("alice".into()),
-        });
-        assert_eq!(
-            serde_json::to_value(&f).unwrap(),
-            json!({ "from": "alice" })
-        );
-    }
-
-    #[test]
-    fn and_serializes_with_operator_key() {
-        let f: JmapFilter<Cond> = JmapFilter::and(vec![
-            JmapFilter::Condition(Cond {
-                from: Some("a".into()),
-            }),
-            JmapFilter::Condition(Cond {
-                from: Some("b".into()),
-            }),
-        ]);
-        assert_eq!(
-            serde_json::to_value(&f).unwrap(),
-            json!({
-                "operator": "AND",
-                "conditions": [
-                    { "from": "a" },
-                    { "from": "b" },
-                ],
-            }),
-        );
-    }
-
-    #[test]
-    fn not_wraps_a_single_subfilter() {
-        let f: JmapFilter<Cond> = JmapFilter::not(vec![JmapFilter::Condition(Cond {
-            from: Some("a".into()),
-        })]);
-        assert_eq!(
-            serde_json::to_value(&f).unwrap(),
-            json!({
-                "operator": "NOT",
-                "conditions": [{ "from": "a" }],
-            }),
-        );
-    }
-
-    #[test]
-    fn deserialize_discriminates_on_operator_key() {
-        let v = json!({ "from": "alice" });
-        let f: JmapFilter<Cond> = serde_json::from_value(v).unwrap();
-        assert!(matches!(f, JmapFilter::Condition(Cond { from: Some(_) })));
-
-        let v = json!({
-            "operator": "OR",
-            "conditions": [{ "from": "a" }, { "from": "b" }],
-        });
-        let f: JmapFilter<Cond> = serde_json::from_value(v).unwrap();
-        assert!(matches!(
-            f,
-            JmapFilter::Operator(JmapFilterOperator {
-                operator: JmapFilterOperatorKind::Or,
-                ..
-            })
         ));
     }
 }
@@ -1044,23 +622,6 @@ mod set {
         let reply = ok(body);
         let out = run(reply).unwrap();
         assert!(out.not_created.contains_key("c1"));
-    }
-
-    #[test]
-    fn every_set_type_reads_a_created_entry_holding_its_id_alone() {
-        let entry = serde_json::json!({ "id": "x" });
-
-        serde_json::from_value::<io_jmap::rfc8621::mailbox::JmapMailbox>(entry.clone()).unwrap();
-        serde_json::from_value::<io_jmap::rfc8621::email::JmapEmail>(entry.clone()).unwrap();
-        serde_json::from_value::<io_jmap::calendars::calendar::JmapCalendar>(entry.clone())
-            .unwrap();
-        serde_json::from_value::<io_jmap::calendars::calendar_event::JmapCalendarEvent>(
-            entry.clone(),
-        )
-        .unwrap();
-        serde_json::from_value::<io_jmap::rfc9610::address_book::JmapAddressBook>(entry.clone())
-            .unwrap();
-        serde_json::from_value::<io_jmap::rfc9610::contact_card::JmapContactCard>(entry).unwrap();
     }
 }
 
@@ -1314,7 +875,7 @@ mod query_changes {
 }
 
 mod blob_upload {
-    use alloc::{string::ToString, vec, vec::Vec};
+    use alloc::{vec, vec::Vec};
 
     use io_free::io::Io;
     use io_http::coroutine::{Http, HttpOutput};
@@ -1373,24 +934,6 @@ mod blob_upload {
     }
 
     #[test]
-    fn redirect_error_keeps_no_userinfo_nor_query() {
-        let location = "https://alice:hunter2@upload.example.com/a1/?token=s3cr3t";
-        let err = run(send_with(307, &[("Location", location)])).unwrap_err();
-        let message = err.to_string();
-
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("s3cr3t"), "{message}");
-
-        let debug = alloc::format!("{err:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(
-            matches!(&err, JmapBlobUploadError::UnexpectedRedirect(url) if url.as_str() == location),
-            "{err:?}"
-        );
-    }
-
-    #[test]
     fn invalid_json_returns_parse_error() {
         let err = run(ok(b"{nope")).unwrap_err();
         assert!(matches!(err, JmapBlobUploadError::ParseResponse(_)));
@@ -1401,17 +944,6 @@ mod blob_upload {
         let body = br#"{"accountId":"a1","blobId":"b1","type":"text/plain","size":2}"#;
         let run = upload(&make_url(), "text/plain", vec![ok(body)]);
         assert!(run.wire().starts_with("POST "));
-    }
-
-    #[test]
-    fn request_host_keeps_the_port() {
-        let url = "https://api.example.com:8443/jmap/upload/a1/"
-            .parse()
-            .unwrap();
-        let body = br#"{"accountId":"a1","blobId":"b1","type":"text/plain","size":2}"#;
-        let run = upload(&url, "text/plain", vec![ok(body)]);
-        let req = run.wire().to_ascii_lowercase();
-        assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
     }
 
     #[test]
@@ -1434,17 +966,12 @@ mod blob_upload {
 }
 
 mod blob_download {
-    use alloc::{
-        string::{String, ToString},
-        vec,
-        vec::Vec,
-    };
+    use alloc::{string::String, vec, vec::Vec};
 
     use io_free::io::Io;
     use io_http::{
-        coroutine::{Http, HttpOutput, HttpRedirectDecision, HttpSendError, HttpYield},
+        coroutine::{Http, HttpOutput, HttpRedirectDecision, HttpYield},
         rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
-        rfc9112::send::Http11SendError,
     };
     use io_jmap::rfc8620::blob_download::*;
     use secrecy::SecretString;
@@ -1594,30 +1121,6 @@ mod blob_download {
         assert_eq!(sends.collect::<Vec<_>>(), [10, 5]);
     }
 
-    /// Through io-http's layer, redirects whose bodies fill the bound leave
-    /// nothing for the next hop: the chain reads `max_len` bytes at most,
-    /// not one `max_len` per hop.
-    #[test]
-    fn a_chain_of_redirects_reads_the_bound_at_most() {
-        let auth = SecretString::from("Bearer test");
-        let url = make_url();
-        let download = jmap_blob_download(IO, &auth, &url, 8);
-        let moved: &[u8] =
-            b"HTTP/1.1 302 Found\r\nLocation: /jmap/blob/b1\r\nContent-Length: 6\r\n\r\nmoved!";
-        let blob: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nblob";
-        let (output, _) = layered(download, &[moved, blob]);
-
-        assert!(
-            matches!(
-                output,
-                Err(JmapBlobDownloadError::Send(HttpSendError::Send(
-                    Http11SendError::BodyTooLarge(2)
-                )))
-            ),
-            "{output:?}"
-        );
-    }
-
     /// A redirect from https to plain http is never followed, whatever the
     /// host would decide: the host is not even asked.
     #[test]
@@ -1631,39 +1134,6 @@ mod blob_download {
         ));
         assert_eq!(run.requests().len(), 1);
         assert!(run.decides().is_empty());
-    }
-
-    /// io-http's layer replies what the coroutine proposed: a same-origin
-    /// redirect is followed, another is not, nothing sent to its target.
-    #[test]
-    fn layer_answers_the_decision_with_the_proposal() {
-        let auth = SecretString::from("Bearer test");
-        let max_len = HTTP_DEFAULT_MAX_BODY_LEN;
-        let blob: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nblob";
-
-        let same: &[u8] =
-            b"HTTP/1.1 302 Found\r\nLocation: /jmap/blob/b1\r\nContent-Length: 0\r\n\r\n";
-        let url = make_url();
-        let download = jmap_blob_download(IO, &auth, &url, max_len);
-        let (output, written) = layered(download, &[same, blob]);
-        assert_eq!(output.unwrap(), b"blob");
-        let written = String::from_utf8(written).unwrap();
-        assert!(
-            written.contains("GET /jmap/blob/b1 HTTP/1.1\r\n"),
-            "{written}"
-        );
-
-        let other: &[u8] = b"HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com/blob\r\nContent-Length: 0\r\n\r\n";
-        let url = make_url();
-        let download = jmap_blob_download(IO, &auth, &url, max_len);
-        let (output, written) = layered(download, &[other]);
-        assert!(matches!(
-            output,
-            Err(JmapBlobDownloadError::UnexpectedRedirect(url))
-                if url.host_str() == Some("cdn.example.com")
-        ));
-        let written = String::from_utf8(written).unwrap();
-        assert_eq!(written.matches("GET ").count(), 1, "{written}");
     }
 
     /// The bound holds whatever the host decides: five redirects are
@@ -1728,61 +1198,15 @@ mod blob_download {
     }
 
     #[test]
-    fn redirect_error_keeps_no_userinfo_nor_query() {
-        let location = "https://alice:hunter2@cdn.example.com/blob?token=s3cr3t";
-        let err = run(send_with(302, &[("Location", location)])).unwrap_err();
-        let message = err.to_string();
-
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("s3cr3t"), "{message}");
-
-        let debug = alloc::format!("{err:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(
-            matches!(&err, JmapBlobDownloadError::UnexpectedRedirect(url) if url.as_str() == location),
-            "{err:?}"
-        );
-    }
-
-    #[test]
     fn empty_body_succeeds() {
         let data = run(ok(b"")).unwrap();
         assert!(data.is_empty());
-    }
-
-    /// The bound goes up with the request, and io-http's layer enforces
-    /// it on the body it reads.
-    #[test]
-    fn blob_over_max_len_fails() {
-        let auth = SecretString::from("Bearer test");
-        let url = make_url();
-        let download = jmap_blob_download(IO, &auth, &url, 4);
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello blob";
-        let (output, _) = layered(download, &[reply]);
-
-        assert!(matches!(
-            output,
-            Err(JmapBlobDownloadError::Send(HttpSendError::Send(
-                Http11SendError::BodyTooLarge(4)
-            )))
-        ));
     }
 
     #[test]
     fn request_uses_get_method() {
         let run = download(&make_url(), ok(b""));
         assert!(run.wire().starts_with("GET "));
-    }
-
-    #[test]
-    fn request_host_keeps_the_port() {
-        let url = "https://api.example.com:8443/jmap/download/a1/b1/blob"
-            .parse()
-            .unwrap();
-        let run = download(&url, ok(b""));
-        let req = run.wire().to_ascii_lowercase();
-        assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
     }
 }
 
@@ -1903,7 +1327,7 @@ mod push_subscription_get {
 }
 
 mod push_subscription_set {
-    use alloc::{format, string::ToString, vec};
+    use alloc::{string::ToString, vec};
 
     use io_free::io::Io;
     use io_http::coroutine::{Http, HttpOutput};
@@ -1951,32 +1375,6 @@ mod push_subscription_set {
         reply: HttpOutput<'static>,
     ) -> Result<JmapPushSubscriptionSetOutput, JmapPushSubscriptionSetError> {
         script(set(), vec![reply]).output
-    }
-
-    #[test]
-    fn debug_redacts_the_url_and_the_auth_secret() {
-        let create = JmapPushSubscriptionCreate {
-            device_client_id: "a889-ffea-910".to_string(),
-            url: "https://push.example.com/?device=X8980fc".to_string(),
-            keys: Some(JmapPushSubscriptionKeys {
-                p256dh: "BPublicKey".to_string(),
-                auth: "S3cr3tAuth".to_string().into(),
-            }),
-            ..Default::default()
-        };
-
-        let wire = serde_json::to_string(&create).unwrap();
-        assert!(wire.contains("X8980fc"), "{wire}");
-        assert!(wire.contains(r#""auth":"S3cr3tAuth""#), "{wire}");
-
-        let mut args = JmapPushSubscriptionSetArgs::default();
-        args.create("c1", create);
-
-        let debug = format!("{args:?}");
-        assert!(debug.contains("a889-ffea-910"), "{debug}");
-        assert!(debug.contains("BPublicKey"), "{debug}");
-        assert!(!debug.contains("X8980fc"), "{debug}");
-        assert!(!debug.contains("S3cr3tAuth"), "{debug}");
     }
 
     #[test]
@@ -2087,71 +1485,9 @@ mod push_subscription_set {
     }
 }
 
-mod event_source {
-    use io_jmap::rfc8620::event_source::*;
-
-    #[test]
-    fn parses_minimal_state_change() {
-        let json = r#"{"@type":"StateChange","changed":{"u1":{"Email":"s1"}}}"#;
-        let change = JmapStateChange::parse(json).unwrap();
-        assert_eq!(change.r#type, "StateChange");
-        assert_eq!(change.changed.len(), 1);
-        assert_eq!(change.changed["u1"]["Email"], "s1");
-    }
-
-    #[test]
-    fn parses_multi_account_multi_type() {
-        let json = r#"{
-            "@type": "StateChange",
-            "changed": {
-                "acc-a": {"Email": "e1", "Mailbox": "m1"},
-                "acc-b": {"Email": "e2"}
-            }
-        }"#;
-        let change = JmapStateChange::parse(json).unwrap();
-        assert_eq!(change.changed.len(), 2);
-        assert_eq!(change.changed["acc-a"]["Mailbox"], "m1");
-        assert_eq!(change.changed["acc-b"]["Email"], "e2");
-    }
-
-    #[test]
-    fn empty_data_is_keep_alive() {
-        let change = JmapStateChange::parse("").unwrap();
-        assert!(change.changed.is_empty());
-
-        let change = JmapStateChange::parse("   \n  ").unwrap();
-        assert!(change.changed.is_empty());
-    }
-
-    #[test]
-    fn wrong_type_field_rejected() {
-        let json = r#"{"@type":"NotAStateChange","changed":{}}"#;
-        match JmapStateChange::parse(json) {
-            Err(JmapStateChangeParseError::UnexpectedType(t)) => assert_eq!(t, "NotAStateChange"),
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn invalid_json_rejected() {
-        match JmapStateChange::parse("{not json") {
-            Err(JmapStateChangeParseError::InvalidJson(_)) => {}
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn missing_changed_field_defaults_to_empty() {
-        let json = r#"{"@type":"StateChange"}"#;
-        let change = JmapStateChange::parse(json).unwrap();
-        assert!(change.changed.is_empty());
-    }
-}
-
 mod event_source_subscribe {
     use alloc::{
         collections::BTreeMap,
-        format,
         string::{String, ToString},
         vec,
         vec::Vec,
@@ -2230,71 +1566,6 @@ mod event_source_subscribe {
 
     fn closed(run: &Run<Frames>) -> bool {
         matches!(run.asked.last(), Some(HttpYield::StreamClose(_)))
-    }
-
-    #[test]
-    fn subscribe_url_appends_query_params() {
-        let session = JmapSession {
-            event_source_url: "https://jmap.example.org/events".into(),
-            ..synthetic_session()
-        };
-        let url = JmapEventSource::subscribe_url(
-            &session,
-            &["Email", "EmailDelivery"],
-            30,
-            JmapCloseAfter::No,
-        );
-        assert_eq!(
-            url,
-            "https://jmap.example.org/events?types=Email,EmailDelivery&closeafter=no&ping=30"
-        );
-    }
-
-    /// The shape Fastmail and Stalwart send, which appending to would
-    /// subscribe to the literal `{types}`.
-    #[test]
-    fn subscribe_url_expands_the_uri_template() {
-        let session = JmapSession {
-            event_source_url: "https://jmap.example.org/eventsource/?types={types}&closeafter={closeafter}&ping={ping}".into(),
-            ..synthetic_session()
-        };
-        let url = JmapEventSource::subscribe_url(
-            &session,
-            &["Email", "ContactCard"],
-            30,
-            JmapCloseAfter::State,
-        );
-        assert_eq!(
-            url,
-            "https://jmap.example.org/eventsource/?types=Email,ContactCard&closeafter=state&ping=30"
-        );
-    }
-
-    #[test]
-    fn subscribe_url_preserves_existing_query() {
-        let session = JmapSession {
-            event_source_url: "https://jmap.example.org/events?token=abc".into(),
-            ..synthetic_session()
-        };
-        let url = JmapEventSource::subscribe_url(&session, &[], 15, JmapCloseAfter::State);
-        assert_eq!(
-            url,
-            "https://jmap.example.org/events?token=abc&types=*&closeafter=state&ping=15"
-        );
-    }
-
-    #[test]
-    fn request_host_keeps_the_port() {
-        let session = JmapSession {
-            event_source_url: "https://example.org:8443/sse".into(),
-            ..synthetic_session()
-        };
-        let auth = SecretString::from("Bearer t".to_string());
-        let opts = JmapEventSourceOptions::default();
-        let close_after = JmapCloseAfter::No;
-        let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
-        let req = wire(&request(open)).to_ascii_lowercase();
-        assert!(req.contains("\r\nhost: example.org:8443\r\n"), "{req}");
     }
 
     #[test]
@@ -2404,59 +1675,6 @@ mod event_source_subscribe {
         );
     }
 
-    /// The credential goes up unchecked: the host serialising the request
-    /// refuses it, io-http's layer with `InvalidRequest`.
-    #[test]
-    fn authorization_with_cr_lf_returns_invalid_request() {
-        let session = sse_session();
-        let auth = SecretString::from("Bearer t\r\nX-Injected: 1".to_string());
-        let opts = JmapEventSourceOptions::default();
-        let close_after = JmapCloseAfter::No;
-        let open = jmap_event_source_open(IO, &session, &auth, &[], 30, close_after, opts);
-        let (output, written) = layered(open, &[]);
-
-        match output {
-            Err(JmapEventSourceError::Send(HttpSendError::Send(
-                Http11SendError::InvalidRequest(err),
-            ))) => assert_eq!(
-                err,
-                io_http::rfc9110::request::HttpRequestError::InvalidHeaderValue(
-                    "Authorization".into()
-                )
-            ),
-            other => panic!("expected InvalidRequest, got {other:?}"),
-        }
-
-        assert!(written.is_empty());
-    }
-
-    /// The head and the start of the chunked body come in one read: the
-    /// leftover bytes go through io-http's chunk decoder, never straight to
-    /// the SSE parser. The body splits `data:` across two chunks, so the
-    /// broken path produces invalid JSON.
-    #[test]
-    fn streaming_head_leftover_is_chunk_decoded() {
-        let part1 = "event: state\ndata: {\"@type\":\"StateChange\",\"changed\":{\"u1\":";
-        let part2 = "{\"Email\":\"s1\"}}}\n\n";
-        let chunked = format!(
-            "{:x}\r\n{part1}\r\n{:x}\r\n{part2}\r\n0\r\n\r\n",
-            part1.len(),
-            part2.len(),
-        );
-        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n";
-        let wire = format!("{head}{chunked}");
-
-        let (frames, _) = layered(
-            frames(JmapEventSourceOptions::default()),
-            &[wire.as_bytes()],
-        );
-        let frames = frames.unwrap();
-
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].change.r#type, "StateChange");
-        assert_eq!(frames[0].change.changed["u1"]["Email"], "s1");
-    }
-
     #[test]
     fn line_that_never_ends_returns_frame_too_large() {
         let body = [b'a'; 16 * 1024];
@@ -2514,24 +1732,6 @@ mod event_source_subscribe {
 
         assert_eq!(run.output.unwrap().len(), 2000);
         assert_eq!(run.asked.len(), 3);
-    }
-
-    /// A chunk is a transport unit io-http decodes: one larger than a
-    /// mebibyte, in pieces, no longer fails the stream.
-    #[test]
-    fn chunk_over_a_mebibyte_streams_in_pieces() {
-        let frame = b"data: {\"@type\":\"StateChange\",\"changed\":{}}\n\n";
-        let body = frame.repeat(1024 * 1024 / frame.len() + 1);
-        let chunked = format!("{:x}\r\n", body.len());
-        let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunked}");
-        let mut wire = head.into_bytes();
-        wire.extend_from_slice(&body);
-        wire.extend_from_slice(b"\r\n0\r\n\r\n");
-
-        let reads: Vec<&[u8]> = wire.chunks(64 * 1024).collect();
-        let (frames, _) = layered(frames(JmapEventSourceOptions::default()), &reads);
-
-        assert_eq!(frames.unwrap().len(), body.len() / frame.len());
     }
 
     #[test]

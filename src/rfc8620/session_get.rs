@@ -21,12 +21,13 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
+//! use io_free::app;
 //! use io_jmap::client::{JmapClientState, JmapRun};
 //! use io_net_std::view::NetView;
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }
@@ -259,5 +260,56 @@ fn jmap_session_redirect(redirect: &HttpRedirect) -> HttpRedirectDecision {
         HttpRedirectDecision::FollowWithAuth
     } else {
         HttpRedirectDecision::Stop
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use io_http::{coroutine::HttpRedirectDecision, rfc9110::send::HttpRedirect};
+
+    use crate::rfc8620::session_get::*;
+
+    /// The redirect not followed keeps the userinfo of the URL it came
+    /// from, which the message leaves out, with the query.
+    #[test]
+    fn redirect_error_keeps_no_userinfo() {
+        let url = "https://alice:hunter2@api.example.com/jmap/session?token=s3cr3t";
+        let err = JmapSessionGetError::UnexpectedRedirect(url.parse().unwrap());
+        let message = err.to_string();
+
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
+
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+    }
+
+    #[test]
+    fn redirects_ask_the_host_proposing_by_origin() {
+        let to = "https://api.example.com/jmap/session".parse().unwrap();
+        let same = HttpRedirect {
+            url: to,
+            same_origin: true,
+        };
+        let proposed = jmap_session_redirect(&same);
+        assert_eq!(proposed, HttpRedirectDecision::FollowWithAuth);
+
+        let to = "https://www.example.com/.well-known/jmap".parse().unwrap();
+        let other = HttpRedirect {
+            url: to,
+            same_origin: false,
+        };
+        assert_eq!(jmap_session_redirect(&other), HttpRedirectDecision::Stop);
+    }
+
+    /// The refusal shows the URL without its query values.
+    #[test]
+    fn insecure_url_error_keeps_no_query() {
+        let err = JmapSessionGetError::InsecureUrl("http://a.example/?token=s3cr3t".into());
+        assert!(!err.to_string().contains("s3cr3t"), "{err}");
+        assert!(!format!("{err:?}").contains("s3cr3t"), "{err:?}");
     }
 }

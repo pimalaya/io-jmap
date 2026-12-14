@@ -21,7 +21,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -324,4 +325,37 @@ fn serialize_auth<S: Serializer>(auth: &SecretString, serializer: S) -> Result<S
 
 fn deserialize_auth<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SecretString, D::Error> {
     String::deserialize(deserializer).map(SecretString::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use crate::rfc8620::push_subscription::set::*;
+
+    #[test]
+    fn debug_redacts_the_url_and_the_auth_secret() {
+        let create = JmapPushSubscriptionCreate {
+            device_client_id: "a889-ffea-910".to_string(),
+            url: "https://push.example.com/?device=X8980fc".to_string(),
+            keys: Some(JmapPushSubscriptionKeys {
+                p256dh: "BPublicKey".to_string(),
+                auth: "S3cr3tAuth".to_string().into(),
+            }),
+            ..Default::default()
+        };
+
+        let wire = serde_json::to_string(&create).unwrap();
+        assert!(wire.contains("X8980fc"), "{wire}");
+        assert!(wire.contains(r#""auth":"S3cr3tAuth""#), "{wire}");
+
+        let mut args = JmapPushSubscriptionSetArgs::default();
+        args.create("c1", create);
+
+        let debug = format!("{args:?}");
+        assert!(debug.contains("a889-ffea-910"), "{debug}");
+        assert!(debug.contains("BPublicKey"), "{debug}");
+        assert!(!debug.contains("X8980fc"), "{debug}");
+        assert!(!debug.contains("S3cr3tAuth"), "{debug}");
+    }
 }

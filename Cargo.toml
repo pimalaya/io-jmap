@@ -85,7 +85,6 @@ required-features = ["client"]
 
 [dev-dependencies]
 env_logger = "0.11"
-ical-rs = { version = "0.7", default-features = false, features = ["jscalendar", "parser"] }
 io-env-std = { version = "0.1", default-features = false }
 io-net-std = { version = "0.1", default-features = false, features = ["rustls-ring"] }
 secrecy = { version = "0.10", default-features = false }

@@ -569,3 +569,144 @@ impl From<JmapCalendarEventSetError> for JmapClientError {
         Self::CalendarEventSet(err)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::{
+        boxed::Box,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+
+    use io_http::{
+        coroutine::HttpSendError, rfc9110::request::HttpRequestError,
+        rfc9112::send::Http11SendError,
+    };
+    use io_net::NetError;
+
+    use crate::{
+        client::error::JmapClientError,
+        rfc8620::{
+            blob_download::JmapBlobDownloadError,
+            blob_upload::JmapBlobUploadError,
+            error::JmapMethodError,
+            event_source::{JmapStateChangeParseError, subscribe::JmapEventSourceError},
+            get::JmapGetError,
+            send::JmapSendError,
+            session::JmapSessionAccountError,
+            session_get::JmapSessionGetError,
+            set::JmapSetError,
+        },
+        rfc8621::{
+            email::{get::JmapEmailGetError, set::JmapEmailSetError},
+            mailbox::{
+                get::JmapMailboxGetError, query::JmapMailboxQueryError, set::JmapMailboxSetError,
+            },
+            vacation_response::set::JmapVacationResponseSetError,
+        },
+    };
+
+    /// The same network failure reads the same whatever the method, and a
+    /// failure of JMAP's own reads as none.
+    #[test]
+    fn http_send_error_tells_the_network_from_a_refusal() {
+        let connect = HttpSendError::Connect(NetError::TimedOut);
+        let set = JmapSetError::Send(JmapSendError::Send(connect));
+        let err = JmapClientError::from(JmapMailboxSetError::Set(set));
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+            "{err:?}"
+        );
+
+        let lost = HttpSendError::Net(NetError::Eof);
+        let get = JmapGetError::Send(JmapSendError::Send(lost));
+        let err = JmapClientError::from(JmapEmailGetError::Get(get));
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+            "{err:?}"
+        );
+
+        let cut = HttpSendError::Send(Http11SendError::Eof);
+        let err = JmapClientError::from(JmapBlobDownloadError::Send(cut));
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Send(_))),
+            "{err:?}"
+        );
+
+        let status = JmapGetError::Send(JmapSendError::HttpStatus(403));
+        let err = JmapClientError::from(JmapMailboxGetError::Get(status));
+        assert!(err.http_send_error().is_none(), "{err:?}");
+
+        assert!(JmapClientError::MissingSession.http_send_error().is_none());
+    }
+
+    /// A request refused before any byte of it was sent (a scheme the layer
+    /// does not speak, a credential breaking the head) is no failure of the
+    /// exchange.
+    #[test]
+    fn http_send_error_is_none_for_a_refusal() {
+        let ftp = HttpSendError::UrlUnsupportedScheme("ftp".into());
+        let err = JmapClientError::from(JmapBlobDownloadError::Send(ftp));
+        assert!(err.http_send_error().is_none(), "{err:?}");
+
+        let header = String::from("Bearer t\r\nX-Injected: 1");
+        let invalid = HttpRequestError::InvalidHeaderValue(header);
+        let injected = HttpSendError::Send(Http11SendError::InvalidRequest(invalid));
+        let err = JmapClientError::from(JmapBlobDownloadError::Send(injected));
+        assert!(err.http_send_error().is_none(), "{err:?}");
+    }
+
+    /// Each message of a chain says its own level once: none repeats the
+    /// message of the error its `source` returns (GUIDELINES crate-009).
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let send = || JmapSendError::Send(lost());
+        let forbidden = || JmapMethodError::Forbidden { description: None };
+        let parse = || serde_json::from_str::<u8>("x").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(send()),
+            Box::new(JmapSendError::ParseResponse(parse())),
+            Box::new(JmapGetError::Send(send())),
+            Box::new(JmapGetError::Method(forbidden())),
+            Box::new(JmapSetError::Send(send())),
+            Box::new(JmapMailboxGetError::Get(JmapGetError::Send(send()))),
+            Box::new(JmapMailboxGetError::Account(JmapSessionAccountError(
+                "urn:ietf:params:jmap:mail".into(),
+            ))),
+            Box::new(JmapMailboxQueryError::Send(send())),
+            Box::new(JmapMailboxQueryError::QueryMethod(forbidden())),
+            Box::new(JmapEmailSetError::Set(JmapSetError::Method(forbidden()))),
+            Box::new(JmapVacationResponseSetError::Send(send())),
+            Box::new(JmapSessionGetError::Send(lost())),
+            Box::new(JmapSessionGetError::ParseSession(parse())),
+            Box::new(JmapEventSourceError::Send(lost())),
+            Box::new(JmapEventSourceError::DecodeFrame(
+                JmapStateChangeParseError::InvalidJson(parse()),
+            )),
+            Box::new(JmapBlobDownloadError::Send(lost())),
+            Box::new(JmapBlobUploadError::Send(lost())),
+            Box::new(JmapClientError::MailboxGet(JmapMailboxGetError::Get(
+                JmapGetError::Send(send()),
+            ))),
+        ];
+
+        for err in errors {
+            let mut cur: Option<&dyn Error> = Some(err.as_ref());
+            let mut chain = Vec::new();
+
+            while let Some(err) = cur {
+                chain.push(err.to_string());
+                cur = err.source();
+            }
+
+            for pair in chain.windows(2) {
+                assert!(!pair[0].contains(&pair[1]), "{chain:#?}");
+            }
+        }
+    }
+}

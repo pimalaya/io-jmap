@@ -10,17 +10,23 @@
 //! The full test flow exercises:
 //!
 //! ```text
-//! SESSION GET
+//! SESSION GET           (Stalwart from the base URL, through
+//!                          /.well-known/jmap; Fastmail from the session URL)
 //!   → MAILBOX QUERY       (baseline: at least one mailbox exists)
 //!   → MAILBOX SET create  (create test mailbox)
 //!   → MAILBOX GET         (verify creation)
 //!   → MAILBOX SET update  (rename)
+//!   → MAILBOX CHANGES     (the rename is listed as updated)
 //!   → MAILBOX GET         (verify rename)
+//!   → RAW Mailbox/get     (one raw call)
 //!   → BLOB UPLOAD         (upload raw RFC 5322 message)
+//!   → EMAIL PARSE         (parse the uploaded blob)
 //!   → EMAIL IMPORT        (import blob into test mailbox)
+//!   → BLOB DOWNLOAD       (the uploaded bytes come back)
 //!   → EMAIL QUERY         (verify exactly one email in mailbox)
 //!   → EMAIL GET           (fetch by id)
 //!   → EMAIL SET           (add $seen keyword)
+//!   → EMAIL CHANGES       (the keyword is listed as updated)
 //!   → EMAIL SET           (remove $seen keyword)
 //!   → THREAD GET          (verify thread references the email)
 //!   → EMAIL SET destroy   (cleanup)
@@ -38,11 +44,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::app;
 use io_jmap::{
     client::{JmapClientState, JmapRun},
+    rfc8620::request::JmapBatch,
     rfc8621::{
-        email::{get::*, import::*, query::*, set::*},
-        mailbox::{get::*, query::*, set::*},
+        email::{changes::*, get::*, import::*, parse::*, query::*, set::*},
+        mailbox::{changes::*, get::*, query::*, set::*},
         thread::get::*,
     },
 };
@@ -50,7 +58,7 @@ use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::Url;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }
@@ -68,8 +76,8 @@ impl AsRef<Arc<NetView>> for Config {
 /// A shared end-to-end JMAP test flow over plain HTTP.
 pub fn run_jmap(host: &str, port: u16, http_auth: &str, email: &str) {
     let _ = env_logger::try_init();
-    let session_url = format!("http://{host}:{port}/jmap/session");
-    run(&session_url, http_auth, email)
+    let base_url = format!("http://{host}:{port}/");
+    run(&base_url, http_auth, email)
 }
 
 /// A shared end-to-end JMAP test flow over HTTPS (TLS).
@@ -79,6 +87,8 @@ pub fn run_jmaps(host: &str, _port: u16, http_auth: &str, email: &str) {
     run(&session_url, http_auth, email)
 }
 
+/// The flow, its session read from `session_url`: a session URL, or a base
+/// URL read through `/.well-known/jmap`.
 fn run(session_url: &str, http_auth: &str, email: &str) {
     let token = SecretString::from(http_auth.to_owned());
 
@@ -153,7 +163,7 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             .expect("created mailbox has no id")
     };
 
-    {
+    let mailbox_state = {
         let opts = JmapMailboxGetOptions {
             ids: Some(vec![mbox_id.clone()]),
             ..Default::default()
@@ -162,6 +172,7 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         let JmapMailboxGetOutput {
             mailboxes,
             not_found,
+            new_state,
             ..
         } = app
             .jmap_mailbox_get(&mut state, opts)
@@ -181,7 +192,9 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             Some(mbox_name.as_str()),
             "MAILBOX GET: name mismatch"
         );
-    }
+
+        new_state
+    };
 
     let mbox_name_2 = format!("{mbox_name}-renamed");
 
@@ -210,6 +223,18 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
     }
 
     {
+        let opts = JmapMailboxChangesOptions::default();
+        let changes = app
+            .jmap_mailbox_changes(&mut state, mailbox_state, opts)
+            .unwrap_or_else(|err| panic!("MAILBOX CHANGES: {err}"));
+
+        assert!(
+            changes.updated.contains(&mbox_id),
+            "MAILBOX CHANGES: rename not listed: {changes:?}"
+        );
+    }
+
+    {
         let opts = JmapMailboxGetOptions {
             ids: Some(vec![mbox_id.clone()]),
             ..Default::default()
@@ -226,16 +251,52 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         );
     }
 
+    {
+        let mut batch = JmapBatch::new();
+        let args = serde_json::json!({ "accountId": account_id, "ids": [mbox_id] });
+        let call_id = batch.add("Mailbox/get", args);
+        let using = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"];
+        let request = batch.into_request(using.map(String::from).to_vec());
+
+        let response = app
+            .jmap_raw(&mut state, request)
+            .unwrap_or_else(|err| panic!("RAW Mailbox/get: {err}"));
+
+        let (name, args, id) = &response.method_responses[0];
+        assert_eq!(
+            (name.as_str(), id.as_str()),
+            ("Mailbox/get", call_id.as_str())
+        );
+        assert!(args.get().contains(&mbox_name_2), "RAW Mailbox/get: {args}");
+    }
+
+    let eml = build_eml(email).into_bytes();
+
     let blob_id = {
         let upload_url = session
             .resolve_upload_url(&account_id)
             .expect("parse upload URL");
-        let eml = build_eml(email).into_bytes();
 
-        app.jmap_blob_upload(&mut state, &upload_url, "message/rfc822", eml)
+        app.jmap_blob_upload(&mut state, &upload_url, "message/rfc822", eml.clone())
             .unwrap_or_else(|err| panic!("BLOB UPLOAD: {err}"))
             .blob_id
     };
+
+    {
+        let blob_ids = vec![blob_id.clone()];
+        let opts = JmapEmailParseOptions::default();
+
+        let JmapEmailParseOutput { parsed, .. } = app
+            .jmap_email_parse(&mut state, blob_ids, opts)
+            .unwrap_or_else(|err| panic!("EMAIL PARSE: {err}"));
+
+        let parsed = parsed.get(&blob_id).expect("EMAIL PARSE: blob not parsed");
+        assert_eq!(
+            parsed.subject.as_deref(),
+            Some("io-jmap integration test"),
+            "EMAIL PARSE: subject mismatch"
+        );
+    }
 
     {
         let mut mailbox_ids = BTreeMap::new();
@@ -261,6 +322,18 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         );
     }
 
+    {
+        let download_url = session
+            .resolve_download_url(&account_id, &blob_id, "test.eml", "message/rfc822")
+            .expect("parse download URL");
+
+        let data = app
+            .jmap_blob_download(&mut state, &download_url)
+            .unwrap_or_else(|err| panic!("BLOB DOWNLOAD: {err}"));
+
+        assert_eq!(data, eml, "BLOB DOWNLOAD: bytes differ from the upload");
+    }
+
     let (email_id, thread_id) = {
         let filter = JmapEmailFilter {
             in_mailbox: Some(mbox_id.clone()),
@@ -281,11 +354,14 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         (id, tid)
     };
 
-    {
+    let email_state = {
         let ids = vec![email_id.clone()];
 
         let JmapEmailGetOutput {
-            emails, not_found, ..
+            emails,
+            not_found,
+            new_state,
+            ..
         } = app
             .jmap_email_get(&mut state, ids, JmapEmailGetOptions::default())
             .unwrap_or_else(|err| panic!("EMAIL GET: {err}"));
@@ -296,7 +372,9 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
             Some(email_id.as_str()),
             "EMAIL GET: id mismatch"
         );
-    }
+
+        new_state
+    };
 
     {
         let mut args = JmapEmailSetArgs::default();
@@ -309,6 +387,18 @@ fn run(session_url: &str, http_auth: &str, email: &str) {
         assert!(
             not_updated.is_empty(),
             "EMAIL SET $seen: not_updated = {not_updated:?}"
+        );
+    }
+
+    {
+        let opts = JmapEmailChangesOptions::default();
+        let changes = app
+            .jmap_email_changes(&mut state, email_state, opts)
+            .unwrap_or_else(|err| panic!("EMAIL CHANGES: {err}"));
+
+        assert!(
+            changes.updated.contains(&email_id),
+            "EMAIL CHANGES: keyword not listed: {changes:?}"
         );
     }
 

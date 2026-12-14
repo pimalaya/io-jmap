@@ -18,7 +18,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -287,4 +288,26 @@ struct EmailCopyArgs {
     from_account_id: String,
     account_id: String,
     create: BTreeMap<String, JmapEmailCopyArgs>,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use serde_json::{from_value, json};
+
+    use crate::rfc8621::email::copy::*;
+
+    #[test]
+    fn the_standard_set_errors_are_typed() {
+        for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
+            let error = json!({"type": name, "description": "d"});
+            let refused: JmapEmailCopyItemError = from_value(error).unwrap();
+            assert!(
+                !matches!(refused, JmapEmailCopyItemError::Other { .. }),
+                "{name}"
+            );
+            assert_eq!(refused.to_string(), format!("JMAP {name}: d"));
+        }
+    }
 }

@@ -20,7 +20,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -401,4 +402,50 @@ struct IdentitySetResponse {
     not_updated: Option<BTreeMap<String, JmapIdentitySetItemError>>,
     #[serde(default)]
     not_destroyed: Option<BTreeMap<String, JmapIdentitySetItemError>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use serde_json::{from_value, json};
+
+    use crate::rfc8621::identity::set::*;
+
+    #[test]
+    fn identity_update_clears_a_nullable_property() {
+        let patch = JmapIdentityUpdate {
+            reply_to: Some(None),
+            bcc: Some(None),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "replyTo": null, "bcc": null })
+        );
+    }
+
+    #[test]
+    fn a_refusal_reads_as_its_type_and_description() {
+        let refused: JmapIdentitySetItemError =
+            from_value(json!({ "type": "singleton", "description": "d" })).unwrap();
+
+        assert!(matches!(
+            refused,
+            JmapIdentitySetItemError::Singleton { .. }
+        ));
+        assert_eq!(refused.to_string(), "JMAP singleton: d");
+    }
+
+    #[test]
+    fn an_unmodelled_error_keeps_its_type_and_description() {
+        let refused: JmapIdentitySetItemError =
+            from_value(json!({ "type": "forbiddenFrom", "description": "d" })).unwrap();
+
+        assert!(matches!(
+            &refused,
+            JmapIdentitySetItemError::Other { type_name, .. } if type_name == "forbiddenFrom"
+        ));
+        assert_eq!(refused.to_string(), "JMAP forbiddenFrom: d");
+    }
 }

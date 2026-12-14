@@ -18,7 +18,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -254,4 +255,44 @@ struct ContactCardCopyArgs {
     from_account_id: String,
     account_id: String,
     create: BTreeMap<String, JmapContactCardCopyArgs>,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use serde_json::{from_value, json};
+
+    use crate::rfc9610::contact_card::copy::*;
+
+    #[test]
+    fn already_exists_keeps_the_id_the_server_names() {
+        let refused: JmapContactCardCopyItemError = from_value(json!({
+            "type": "alreadyExists",
+            "existingId": "K1",
+            "description": "d",
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            &refused,
+            JmapContactCardCopyItemError::AlreadyExists { existing_id, .. } if existing_id == "K1"
+        ));
+        assert_eq!(
+            refused.to_string(),
+            "JMAP alreadyExists (existing id K1): d"
+        );
+    }
+
+    #[test]
+    fn an_unmodelled_error_keeps_its_type_and_description() {
+        let refused: JmapContactCardCopyItemError =
+            from_value(json!({ "type": "forbidden", "description": "d" })).unwrap();
+
+        assert!(matches!(
+            &refused,
+            JmapContactCardCopyItemError::Other { type_name, .. } if type_name == "forbidden"
+        ));
+        assert_eq!(refused.to_string(), "JMAP forbidden: d");
+    }
 }

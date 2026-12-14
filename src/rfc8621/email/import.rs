@@ -19,7 +19,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -288,4 +289,26 @@ pub async fn jmap_email_import<V: Yields<HttpSend>>(
 struct EmailImportArgs {
     account_id: String,
     emails: BTreeMap<String, JmapEmailImportArgs>,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use serde_json::{from_value, json};
+
+    use crate::rfc8621::email::import::*;
+
+    #[test]
+    fn the_standard_set_errors_are_typed() {
+        for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
+            let error = json!({"type": name, "description": "d"});
+            let refused: JmapEmailImportItemError = from_value(error).unwrap();
+            assert!(
+                !matches!(refused, JmapEmailImportItemError::Other { .. }),
+                "{name}"
+            );
+            assert_eq!(refused.to_string(), format!("JMAP {name}: d"));
+        }
+    }
 }

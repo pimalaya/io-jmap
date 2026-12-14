@@ -25,6 +25,7 @@
 //!     atomic::{AtomicBool, Ordering},
 //! };
 //!
+//! use io_free::app;
 //! use io_jmap::{
 //!     client::{JmapClientState, JmapRun},
 //!     rfc8620::event_source::{
@@ -36,7 +37,7 @@
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }
@@ -86,7 +87,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::{
@@ -340,6 +341,32 @@ impl JmapEventSourceLease {
     }
 }
 
+/// Forgets the leases of the sources that ended and takes those of the
+/// sources dropped before their end, giving their streams to close; the
+/// leases of the live sources stay.
+pub(crate) fn jmap_event_source_take_dropped(
+    leases: &mut Vec<JmapEventSourceLease>,
+) -> Vec<HttpStream> {
+    let mut dropped = Vec::new();
+    let mut i = 0;
+
+    while let Some(lease) = leases.get(i) {
+        if lease.is_done() {
+            leases.swap_remove(i);
+            continue;
+        }
+
+        if !lease.is_dropped() {
+            i += 1;
+            continue;
+        }
+
+        dropped.push(leases.swap_remove(i).stream);
+    }
+
+    dropped
+}
+
 /// Subscribes to the Event Source of `session`.
 ///
 /// `types` filters JMAP data types (empty = all). `ping_seconds` sets the
@@ -489,5 +516,96 @@ async fn jmap_event_source_end<V: Yields<HttpStreamClose>>(
     if !source.is_done() {
         source.end();
         let _ = http_stream_close(io, source.stream).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::AtomicBool;
+
+    use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
+
+    use io_http::coroutine::HttpStream;
+
+    use crate::rfc8620::{
+        event_source::{JmapCloseAfter, subscribe::*},
+        session::JmapSession,
+    };
+
+    fn session(event_source_url: &str) -> JmapSession {
+        JmapSession {
+            username: String::new(),
+            accounts: BTreeMap::new(),
+            primary_accounts: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
+            api_url: "https://example.org/api".parse().unwrap(),
+            download_url: String::new(),
+            upload_url: String::new(),
+            event_source_url: event_source_url.into(),
+            state: String::new(),
+        }
+    }
+
+    #[test]
+    fn subscribe_url_appends_query_params() {
+        let session = session("https://jmap.example.org/events");
+        let types = ["Email", "EmailDelivery"];
+        let url = JmapEventSource::subscribe_url(&session, &types, 30, JmapCloseAfter::No);
+        assert_eq!(
+            url,
+            "https://jmap.example.org/events?types=Email,EmailDelivery&closeafter=no&ping=30"
+        );
+    }
+
+    /// The shape Fastmail and Stalwart send, which appending to would
+    /// subscribe to the literal `{types}`.
+    #[test]
+    fn subscribe_url_expands_the_uri_template() {
+        let session = session(
+            "https://jmap.example.org/eventsource/?types={types}&closeafter={closeafter}&ping={ping}",
+        );
+        let types = ["Email", "ContactCard"];
+        let url = JmapEventSource::subscribe_url(&session, &types, 30, JmapCloseAfter::State);
+        assert_eq!(
+            url,
+            "https://jmap.example.org/eventsource/?types=Email,ContactCard&closeafter=state&ping=30"
+        );
+    }
+
+    #[test]
+    fn subscribe_url_preserves_existing_query() {
+        let session = session("https://jmap.example.org/events?token=abc");
+        let url = JmapEventSource::subscribe_url(&session, &[], 15, JmapCloseAfter::State);
+        assert_eq!(
+            url,
+            "https://jmap.example.org/events?token=abc&types=*&closeafter=state&ping=15"
+        );
+    }
+
+    fn lease(stream: u32, done: bool) -> (JmapEventSourceLease, Arc<AtomicBool>) {
+        let done = Arc::new(AtomicBool::new(done));
+        let stream = HttpStream(stream);
+        let lease = JmapEventSourceLease {
+            stream,
+            done: Arc::clone(&done),
+        };
+        (lease, done)
+    }
+
+    /// A source dropped before its end has its stream taken to close, one
+    /// that ended is forgotten, dropped or not, and a live one stays.
+    #[test]
+    fn dropped_sources_are_taken_ended_ones_forgotten() {
+        let (live, _source) = lease(0, false);
+        let (dropped, _) = lease(1, false);
+        let (ended, _) = lease(2, true);
+        let (ended_live, _ended_source) = lease(3, true);
+        let mut leases = vec![live, dropped, ended, ended_live];
+
+        let taken = jmap_event_source_take_dropped(&mut leases);
+
+        assert_eq!(taken, [HttpStream(1)]);
+        let kept: Vec<_> = leases.iter().map(|lease| lease.stream).collect();
+        assert_eq!(kept, [HttpStream(0)]);
     }
 }

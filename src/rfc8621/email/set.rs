@@ -18,7 +18,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -514,5 +515,81 @@ fn strip_nulls(value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(strip_nulls),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::BTreeMap, format, string::ToString, vec};
+
+    use serde_json::{from_value, json};
+
+    use crate::rfc8621::email::{
+        JmapEmail, JmapEmailAddress, JmapEmailBodyPart,
+        set::{JmapEmailPatch, JmapEmailSetArgs, JmapEmailSetItemError},
+    };
+
+    #[test]
+    fn the_standard_set_errors_are_typed() {
+        for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
+            let error = json!({"type": name, "description": "d"});
+            let refused: JmapEmailSetItemError = from_value(error).unwrap();
+            assert!(
+                !matches!(refused, JmapEmailSetItemError::Other { .. }),
+                "{name}"
+            );
+            assert_eq!(refused.to_string(), format!("JMAP {name}: d"));
+        }
+    }
+
+    #[test]
+    fn create_omits_unset_properties() {
+        let email = JmapEmail {
+            mailbox_ids: Some(BTreeMap::from([("drafts".to_string(), true)])),
+            subject: Some("Hi".to_string()),
+            from: Some(vec![JmapEmailAddress {
+                name: None,
+                email: "a@example.org".to_string(),
+            }]),
+            text_body: Some(vec![JmapEmailBodyPart {
+                part_id: Some("1".to_string()),
+                r#type: Some("text/plain".to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let mut args = JmapEmailSetArgs::default();
+        args.create("k1", email);
+
+        assert_eq!(
+            serde_json::to_value(args).unwrap(),
+            json!({
+                "create": {"k1": {
+                    "mailboxIds": {"drafts": true},
+                    "subject": "Hi",
+                    "from": [{"email": "a@example.org"}],
+                    "textBody": [{"partId": "1", "type": "text/plain"}],
+                }},
+            })
+        );
+    }
+
+    #[test]
+    fn patch_paths_escape_keywords_and_mailbox_ids() {
+        let patch = JmapEmailPatch::default()
+            .set_keyword("todo/later")
+            .unset_keyword("a~b")
+            .add_to_mailbox("m/1")
+            .remove_from_mailbox("m~2");
+
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({
+                "keywords/todo~1later": true,
+                "keywords/a~0b": null,
+                "mailboxIds/m~11": true,
+                "mailboxIds/m~02": null,
+            })
+        );
     }
 }

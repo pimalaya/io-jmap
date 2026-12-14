@@ -302,3 +302,110 @@ pub struct JmapDeliveryStatus {
     /// Whether the message has been displayed to the recipient.
     pub displayed: JmapDisplayed,
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc8621::email_submission::JmapEmailSubmissionSetItemError;
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn a_refusal_reads_as_its_type_and_description() {
+        let refused: JmapEmailSubmissionSetItemError = from_value(json!({
+            "type": "forbiddenFrom",
+            "description": "Not your address",
+        }))
+        .unwrap();
+
+        assert_eq!(refused.to_string(), "JMAP forbiddenFrom: Not your address");
+    }
+
+    #[test]
+    fn too_large_keeps_the_size_the_server_sends() {
+        let refused: JmapEmailSubmissionSetItemError =
+            from_value(json!({ "type": "tooLarge", "maxSize": 1000 })).unwrap();
+
+        assert!(matches!(
+            refused,
+            JmapEmailSubmissionSetItemError::TooLarge {
+                max_size: Some(1000),
+                ..
+            }
+        ));
+        assert_eq!(refused.to_string(), "JMAP tooLarge (at most 1000 octets)");
+    }
+
+    #[test]
+    fn invalid_recipients_keeps_the_addresses_the_server_lists() {
+        let refused: JmapEmailSubmissionSetItemError = from_value(json!({
+            "type": "invalidRecipients",
+            "invalidRecipients": ["a@x", "b@y"],
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            &refused,
+            JmapEmailSubmissionSetItemError::InvalidRecipients {
+                invalid_recipients,
+                ..
+            } if invalid_recipients == &["a@x", "b@y"]
+        ));
+        assert_eq!(refused.to_string(), "JMAP invalidRecipients [a@x, b@y]");
+    }
+
+    #[test]
+    fn invalid_recipients_without_a_list_reads_empty() {
+        let refused: JmapEmailSubmissionSetItemError =
+            from_value(json!({ "type": "invalidRecipients", "description": "d" })).unwrap();
+
+        assert!(matches!(
+            &refused,
+            JmapEmailSubmissionSetItemError::InvalidRecipients {
+                invalid_recipients,
+                ..
+            } if invalid_recipients.is_empty()
+        ));
+        assert_eq!(refused.to_string(), "JMAP invalidRecipients: d");
+    }
+
+    #[test]
+    fn too_many_recipients_keeps_the_limit_the_server_sends() {
+        let refused: JmapEmailSubmissionSetItemError =
+            from_value(json!({ "type": "tooManyRecipients", "maxRecipients": 50 })).unwrap();
+
+        assert!(matches!(
+            refused,
+            JmapEmailSubmissionSetItemError::TooManyRecipients {
+                max_recipients: Some(50),
+                ..
+            }
+        ));
+        assert_eq!(
+            refused.to_string(),
+            "JMAP tooManyRecipients (at most 50 recipients)"
+        );
+
+        let refused: JmapEmailSubmissionSetItemError =
+            from_value(json!({ "type": "tooManyRecipients" })).unwrap();
+
+        assert!(matches!(
+            refused,
+            JmapEmailSubmissionSetItemError::TooManyRecipients {
+                max_recipients: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_rfc_spelling_of_cannot_unsend_is_read() {
+        let refused: JmapEmailSubmissionSetItemError =
+            from_value(json!({ "type": "cannotUnsend" })).unwrap();
+
+        assert!(matches!(
+            refused,
+            JmapEmailSubmissionSetItemError::CannotUnsendMessage { .. }
+        ));
+    }
+}

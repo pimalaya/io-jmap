@@ -362,3 +362,35 @@ pub(crate) fn write_properties(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc8620::error::JmapMethodError;
+
+    #[test]
+    fn an_unmodelled_type_keeps_what_the_server_said() {
+        let err: JmapMethodError = serde_json::from_value(serde_json::json!({
+            "type": "fromAccountNotFound",
+            "description": "Not a valid accountId",
+        }))
+        .unwrap();
+
+        assert_eq!(
+            err.to_string(),
+            "JMAP fromAccountNotFound: Not a valid accountId"
+        );
+    }
+
+    #[test]
+    fn invalid_arguments_name_the_arguments() {
+        let err: JmapMethodError = serde_json::from_value(serde_json::json!({
+            "type": "invalidArguments",
+            "arguments": ["filter/inMailbox"],
+        }))
+        .unwrap();
+
+        assert_eq!(err.to_string(), "JMAP invalidArguments [filter/inMailbox]");
+    }
+}

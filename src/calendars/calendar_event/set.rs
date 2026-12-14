@@ -29,7 +29,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -385,4 +386,109 @@ struct CalendarEventSetRequest {
 
 fn is_false(b: &bool) -> bool {
     !b
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use crate::calendars::calendar_event::set::JmapCalendarEventPatch;
+    use serde_json::{Map, Value, json};
+
+    fn object(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(object) => object,
+            _ => panic!("not an object"),
+        }
+    }
+
+    #[test]
+    fn a_member_changed_goes_whole() {
+        let base = object(json!({ "uid": "u", "title": "Standup", "duration": "PT30M" }));
+        let staged = object(json!({ "uid": "u", "title": "Daily", "duration": "PT30M" }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "title": "Daily" })
+        );
+        assert!(JmapCalendarEventPatch::diff(&base, &base).0.is_empty());
+    }
+
+    #[test]
+    fn a_member_removed_is_nulled_but_never_the_uid() {
+        let base = object(json!({ "uid": "u", "title": "Standup" }));
+        let staged = object(json!({}));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "title": null })
+        );
+    }
+
+    #[test]
+    fn a_first_override_sets_the_member_whole() {
+        let base = object(json!({ "uid": "u" }));
+        let staged = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": { "2026-10-08T09:00:00": { "title": "Moved" } },
+        }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "recurrenceOverrides": { "2026-10-08T09:00:00": { "title": "Moved" } } })
+        );
+    }
+
+    #[test]
+    fn overrides_are_patched_one_recurrence_id_at_a_time() {
+        let base = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": {
+                "2026-10-08T09:00:00": { "title": "Moved" },
+                "2026-10-15T09:00:00": { "excluded": true },
+                "a/b~c": { "title": "Escaped" },
+            },
+        }));
+        let staged = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": {
+                "2026-10-08T09:00:00": { "title": "Moved again" },
+                "2026-10-15T09:00:00": { "excluded": true },
+                "2026-10-22T09:00:00": { "excluded": true },
+            },
+        }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({
+                "recurrenceOverrides/2026-10-08T09:00:00": { "title": "Moved again" },
+                "recurrenceOverrides/2026-10-22T09:00:00": { "excluded": true },
+                "recurrenceOverrides/a~1b~0c": null,
+            })
+        );
+    }
+
+    #[test]
+    fn overrides_removed_whole_are_nulled_whole() {
+        let base = object(json!({
+            "uid": "u",
+            "recurrenceOverrides": { "2026-10-08T09:00:00": { "title": "Moved" } },
+        }));
+        let staged = object(json!({ "uid": "u" }));
+
+        let patch = JmapCalendarEventPatch::diff(&staged, &base);
+
+        assert_eq!(
+            Value::Object(patch.0.into_iter().collect()),
+            json!({ "recurrenceOverrides": null })
+        );
+    }
 }

@@ -19,7 +19,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -325,4 +326,53 @@ struct AddressBookSetRequest {
     account_id: String,
     #[serde(flatten)]
     args: JmapAddressBookSetArgs,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::rfc9610::address_book::set::{JmapAddressBookSetItemError, JmapAddressBookUpdate};
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn update_clears_a_nullable_property() {
+        let patch = JmapAddressBookUpdate {
+            description: Some(None),
+            share_with: Some(None),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "description": null, "shareWith": null })
+        );
+    }
+
+    #[test]
+    fn a_refusal_reads_as_its_type_and_description() {
+        let refused: JmapAddressBookSetItemError = from_value(json!({
+            "type": "addressBookHasContents",
+            "description": "d",
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            refused,
+            JmapAddressBookSetItemError::AddressBookHasContents { .. }
+        ));
+        assert_eq!(refused.to_string(), "JMAP addressBookHasContents: d");
+    }
+
+    #[test]
+    fn an_unmodelled_error_keeps_its_type_and_description() {
+        let refused: JmapAddressBookSetItemError =
+            from_value(json!({ "type": "overQuota", "description": "d" })).unwrap();
+
+        assert!(matches!(
+            &refused,
+            JmapAddressBookSetItemError::Other { type_name, .. } if type_name == "overQuota"
+        ));
+        assert_eq!(refused.to_string(), "JMAP overQuota: d");
+    }
 }

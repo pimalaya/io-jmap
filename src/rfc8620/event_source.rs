@@ -120,3 +120,65 @@ impl JmapCloseAfter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc8620::event_source::*;
+
+    #[test]
+    fn parses_minimal_state_change() {
+        let json = r#"{"@type":"StateChange","changed":{"u1":{"Email":"s1"}}}"#;
+        let change = JmapStateChange::parse(json).unwrap();
+        assert_eq!(change.r#type, "StateChange");
+        assert_eq!(change.changed.len(), 1);
+        assert_eq!(change.changed["u1"]["Email"], "s1");
+    }
+
+    #[test]
+    fn parses_multi_account_multi_type() {
+        let json = r#"{
+            "@type": "StateChange",
+            "changed": {
+                "acc-a": {"Email": "e1", "Mailbox": "m1"},
+                "acc-b": {"Email": "e2"}
+            }
+        }"#;
+        let change = JmapStateChange::parse(json).unwrap();
+        assert_eq!(change.changed.len(), 2);
+        assert_eq!(change.changed["acc-a"]["Mailbox"], "m1");
+        assert_eq!(change.changed["acc-b"]["Email"], "e2");
+    }
+
+    #[test]
+    fn empty_data_is_keep_alive() {
+        let change = JmapStateChange::parse("").unwrap();
+        assert!(change.changed.is_empty());
+
+        let change = JmapStateChange::parse("   \n  ").unwrap();
+        assert!(change.changed.is_empty());
+    }
+
+    #[test]
+    fn wrong_type_field_rejected() {
+        let json = r#"{"@type":"NotAStateChange","changed":{}}"#;
+        match JmapStateChange::parse(json) {
+            Err(JmapStateChangeParseError::UnexpectedType(t)) => assert_eq!(t, "NotAStateChange"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_json_rejected() {
+        match JmapStateChange::parse("{not json") {
+            Err(JmapStateChangeParseError::InvalidJson(_)) => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_changed_field_defaults_to_empty() {
+        let json = r#"{"@type":"StateChange"}"#;
+        let change = JmapStateChange::parse(json).unwrap();
+        assert!(change.changed.is_empty());
+    }
+}

@@ -54,10 +54,11 @@ This library is composed of 2 layers, all no_std, behind the `client` feature (e
 An application declares its catalogue once with io-free's `app!`, then calls the commands of `JmapRun` on it, lending each a `JmapClientState` that keeps the connections, the credential and the session from command to command:
 
 ```rust,ignore
+use io_free::app;
 use io_jmap::client::{JmapClientState, JmapRun};
 use secrecy::SecretString;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }

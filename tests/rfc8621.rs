@@ -35,7 +35,6 @@ use io_jmap::{
             set::*,
         },
         email_submission::{JmapEmailSubmissionSetItemError, cancel::*, set::*},
-        identity::set::JmapIdentityUpdate,
         mailbox::{
             get::{
                 JmapMailboxGetError, JmapMailboxGetOptions, JmapMailboxGetOutput, jmap_mailbox_get,
@@ -45,15 +44,15 @@ use io_jmap::{
                 jmap_mailbox_query,
             },
             set::{
-                JmapMailboxCreate, JmapMailboxSetArgs, JmapMailboxSetError,
-                JmapMailboxSetItemError, JmapMailboxSetOutput, JmapMailboxUpdate, jmap_mailbox_set,
+                JmapMailboxCreate, JmapMailboxSetArgs, JmapMailboxSetError, JmapMailboxSetOutput,
+                jmap_mailbox_set,
             },
         },
         vacation_response::get::{JmapVacationResponseGetError, jmap_vacation_response_get},
     },
 };
 use secrecy::SecretString;
-use serde_json::{Value, from_value, json};
+use serde_json::Value;
 
 use crate::scripted::{body, ok, request, run, script, send};
 
@@ -757,42 +756,6 @@ fn email_get_list_that_is_no_array_fails() {
 }
 
 #[test]
-fn the_standard_set_errors_are_typed() {
-    for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
-        let error = json!({"type": name, "description": "d"});
-        let expected = format!("JMAP {name}: d");
-
-        let set: JmapEmailSetItemError = from_value(error.clone()).unwrap();
-        assert!(
-            !matches!(set, JmapEmailSetItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(set.to_string(), expected);
-
-        let copy: JmapEmailCopyItemError = from_value(error.clone()).unwrap();
-        assert!(
-            !matches!(copy, JmapEmailCopyItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(copy.to_string(), expected);
-
-        let import: JmapEmailImportItemError = from_value(error.clone()).unwrap();
-        assert!(
-            !matches!(import, JmapEmailImportItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(import.to_string(), expected);
-
-        let mailbox: JmapMailboxSetItemError = from_value(error).unwrap();
-        assert!(
-            !matches!(mailbox, JmapMailboxSetItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(mailbox.to_string(), expected);
-    }
-}
-
-#[test]
 fn email_set_reads_a_refused_keyword_update() {
     let body = br#"{
       "methodResponses": [
@@ -1066,41 +1029,6 @@ fn email_parse_reads_a_null_parsed() {
     assert_eq!(out.not_found, vec!["b2"]);
 }
 
-#[test]
-fn mailbox_update_clears_a_nullable_property() {
-    let patch = JmapMailboxUpdate {
-        parent_id: Some(None),
-        role: Some(None),
-        ..Default::default()
-    };
-    assert_eq!(
-        serde_json::to_value(patch).unwrap(),
-        serde_json::json!({ "parentId": null, "role": null })
-    );
-
-    let patch = JmapMailboxUpdate {
-        parent_id: Some(Some("m1".to_owned())),
-        ..Default::default()
-    };
-    assert_eq!(
-        serde_json::to_value(patch).unwrap(),
-        serde_json::json!({ "parentId": "m1" })
-    );
-}
-
-#[test]
-fn identity_update_clears_a_nullable_property() {
-    let patch = JmapIdentityUpdate {
-        reply_to: Some(None),
-        bcc: Some(None),
-        ..Default::default()
-    };
-    assert_eq!(
-        serde_json::to_value(patch).unwrap(),
-        serde_json::json!({ "replyTo": null, "bcc": null })
-    );
-}
-
 /// The messages of `err` and its sources, joined as an application prints
 /// the whole cause.
 fn chain_text(err: &(dyn Error + 'static)) -> String {
@@ -1171,130 +1099,6 @@ fn mailbox_set_tells_lost_connection_from_refusal() {
 
     let err = run_mailbox_set(send(403, b""), Default::default()).unwrap_err();
     assert!(chain_has_status(&err, 403), "{err:?}");
-}
-
-mod mail_capability {
-    use io_jmap::rfc8620::session::JmapSession;
-    use serde_json::{Value, json};
-
-    fn session(account_capabilities: Value) -> JmapSession {
-        serde_json::from_value(json!({
-            "username": "",
-            "accounts": {
-                "a1": {
-                    "name": "",
-                    "isPersonal": true,
-                    "isReadOnly": false,
-                    "accountCapabilities": account_capabilities,
-                },
-            },
-            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-            "capabilities": {"urn:ietf:params:jmap:mail": {}},
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "",
-            "uploadUrl": "",
-            "eventSourceUrl": "",
-            "state": "s1",
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn mail_limits_read_from_the_account_capability() {
-        let session = session(json!({
-            "urn:ietf:params:jmap:mail": {
-                "maxMailboxesPerEmail": null,
-                "maxMailboxDepth": 10,
-                "maxSizeMailboxName": 490,
-                "maxSizeAttachmentsPerEmail": 50000000,
-                "emailQuerySortOptions": ["receivedAt", "sentAt"],
-                "mayCreateTopLevelMailbox": true,
-            },
-        }));
-
-        let mail = session.mail_capability("a1");
-
-        assert_eq!(mail.max_mailboxes_per_email, None);
-        assert_eq!(mail.max_mailbox_depth, Some(10));
-        assert_eq!(mail.max_size_mailbox_name, Some(490));
-        assert_eq!(mail.max_size_attachments_per_email, Some(50_000_000));
-        assert_eq!(mail.email_query_sort_options, ["receivedAt", "sentAt"]);
-        assert_eq!(mail.may_create_top_level_mailbox, Some(true));
-    }
-
-    #[test]
-    fn no_mail_capability_reads_as_unknown() {
-        let session = session(json!({}));
-
-        let mail = session.mail_capability("a1");
-        assert_eq!(mail.max_mailbox_depth, None);
-        assert!(mail.email_query_sort_options.is_empty());
-        assert_eq!(mail.may_create_top_level_mailbox, None);
-
-        let unknown = session.mail_capability("a2");
-        assert_eq!(unknown.max_size_mailbox_name, None);
-    }
-}
-
-mod email_set {
-    use alloc::{collections::BTreeMap, string::ToString, vec};
-
-    use io_jmap::rfc8621::email::{
-        JmapEmail, JmapEmailAddress, JmapEmailBodyPart,
-        set::{JmapEmailPatch, JmapEmailSetArgs},
-    };
-    use serde_json::json;
-
-    #[test]
-    fn create_omits_unset_properties() {
-        let email = JmapEmail {
-            mailbox_ids: Some(BTreeMap::from([("drafts".to_string(), true)])),
-            subject: Some("Hi".to_string()),
-            from: Some(vec![JmapEmailAddress {
-                name: None,
-                email: "a@example.org".to_string(),
-            }]),
-            text_body: Some(vec![JmapEmailBodyPart {
-                part_id: Some("1".to_string()),
-                r#type: Some("text/plain".to_string()),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        };
-        let mut args = JmapEmailSetArgs::default();
-        args.create("k1", email);
-
-        assert_eq!(
-            serde_json::to_value(args).unwrap(),
-            json!({
-                "create": {"k1": {
-                    "mailboxIds": {"drafts": true},
-                    "subject": "Hi",
-                    "from": [{"email": "a@example.org"}],
-                    "textBody": [{"partId": "1", "type": "text/plain"}],
-                }},
-            })
-        );
-    }
-
-    #[test]
-    fn patch_paths_escape_keywords_and_mailbox_ids() {
-        let patch = JmapEmailPatch::default()
-            .set_keyword("todo/later")
-            .unset_keyword("a~b")
-            .add_to_mailbox("m/1")
-            .remove_from_mailbox("m~2");
-
-        assert_eq!(
-            serde_json::to_value(patch).unwrap(),
-            json!({
-                "keywords/todo~1later": true,
-                "keywords/a~0b": null,
-                "mailboxIds/m~11": true,
-                "mailboxIds/m~02": null,
-            })
-        );
-    }
 }
 
 mod email_import {
@@ -1402,120 +1206,14 @@ mod email_import {
     }
 }
 
-mod email_submission {
-    use alloc::string::ToString;
-
-    use io_jmap::rfc8621::email_submission::JmapEmailSubmissionSetItemError;
-    use serde_json::{from_value, json};
-
-    #[test]
-    fn a_refusal_reads_as_its_type_and_description() {
-        let refused: JmapEmailSubmissionSetItemError = from_value(json!({
-            "type": "forbiddenFrom",
-            "description": "Not your address",
-        }))
-        .unwrap();
-
-        assert_eq!(refused.to_string(), "JMAP forbiddenFrom: Not your address");
-    }
-
-    #[test]
-    fn too_large_keeps_the_size_the_server_sends() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "tooLarge", "maxSize": 1000 })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::TooLarge {
-                max_size: Some(1000),
-                ..
-            }
-        ));
-        assert_eq!(refused.to_string(), "JMAP tooLarge (at most 1000 octets)");
-    }
-
-    #[test]
-    fn invalid_recipients_keeps_the_addresses_the_server_lists() {
-        let refused: JmapEmailSubmissionSetItemError = from_value(json!({
-            "type": "invalidRecipients",
-            "invalidRecipients": ["a@x", "b@y"],
-        }))
-        .unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapEmailSubmissionSetItemError::InvalidRecipients {
-                invalid_recipients,
-                ..
-            } if invalid_recipients == &["a@x", "b@y"]
-        ));
-        assert_eq!(refused.to_string(), "JMAP invalidRecipients [a@x, b@y]");
-    }
-
-    #[test]
-    fn invalid_recipients_without_a_list_reads_empty() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "invalidRecipients", "description": "d" })).unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapEmailSubmissionSetItemError::InvalidRecipients {
-                invalid_recipients,
-                ..
-            } if invalid_recipients.is_empty()
-        ));
-        assert_eq!(refused.to_string(), "JMAP invalidRecipients: d");
-    }
-
-    #[test]
-    fn too_many_recipients_keeps_the_limit_the_server_sends() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "tooManyRecipients", "maxRecipients": 50 })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::TooManyRecipients {
-                max_recipients: Some(50),
-                ..
-            }
-        ));
-        assert_eq!(
-            refused.to_string(),
-            "JMAP tooManyRecipients (at most 50 recipients)"
-        );
-
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "tooManyRecipients" })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::TooManyRecipients {
-                max_recipients: None,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn the_rfc_spelling_of_cannot_unsend_is_read() {
-        let refused: JmapEmailSubmissionSetItemError =
-            from_value(json!({ "type": "cannotUnsend" })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapEmailSubmissionSetItemError::CannotUnsendMessage { .. }
-        ));
-    }
-}
-
 mod identity_set {
-    use alloc::{collections::BTreeMap, string::ToString, vec};
+    use alloc::{collections::BTreeMap, vec};
 
     use io_free::io::Io;
     use io_http::coroutine::{Http, HttpOutput};
     use io_jmap::{rfc8620::session::JmapSession, rfc8621::identity::set::*};
     use secrecy::SecretString;
-    use serde_json::{from_value, json};
+    use serde_json::json;
 
     use crate::scripted::*;
 
@@ -1565,30 +1263,6 @@ mod identity_set {
         assert!(identity.may_delete);
         assert!(out.updated.contains_key("I0"));
     }
-
-    #[test]
-    fn a_refusal_reads_as_its_type_and_description() {
-        let refused: JmapIdentitySetItemError =
-            from_value(json!({ "type": "singleton", "description": "d" })).unwrap();
-
-        assert!(matches!(
-            refused,
-            JmapIdentitySetItemError::Singleton { .. }
-        ));
-        assert_eq!(refused.to_string(), "JMAP singleton: d");
-    }
-
-    #[test]
-    fn an_unmodelled_error_keeps_its_type_and_description() {
-        let refused: JmapIdentitySetItemError =
-            from_value(json!({ "type": "forbiddenFrom", "description": "d" })).unwrap();
-
-        assert!(matches!(
-            &refused,
-            JmapIdentitySetItemError::Other { type_name, .. } if type_name == "forbiddenFrom"
-        ));
-        assert_eq!(refused.to_string(), "JMAP forbiddenFrom: d");
-    }
 }
 
 mod vacation_response_set {
@@ -1602,21 +1276,6 @@ mod vacation_response_set {
     use crate::scripted::*;
 
     const IO: Io<Http> = Io::new();
-
-    /// A field left `None` stays out of the patch, `Some(None)` clears it.
-    #[test]
-    fn a_cleared_field_is_sent_as_null() {
-        let patch = JmapVacationResponseUpdate {
-            subject: Some(None),
-            text_body: Some(Some("away".into())),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            serde_json::to_value(&patch).unwrap(),
-            serde_json::json!({ "subject": null, "textBody": "away" })
-        );
-    }
 
     /// Fastmail answers `newState: null` to an update it applied, echoing
     /// the properties it was sent as a partial object.

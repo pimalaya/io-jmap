@@ -16,7 +16,8 @@
 //! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
 //! # use io_net_std::view::NetView;
-//! # io_free::app! {
+//! # use io_free::app;
+//! # app! {
 //! #     net: io_net_std;
 //! #     env: io_env_std;
 //! # }
@@ -289,4 +290,26 @@ struct VacationResponseSetResponse {
     #[serde(default)]
     updated: Option<BTreeMap<String, Option<serde_json::Value>>>,
     not_updated: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::rfc8621::vacation_response::set::*;
+
+    /// A field left `None` stays out of the patch, `Some(None)` clears it.
+    #[test]
+    fn a_cleared_field_is_sent_as_null() {
+        let patch = JmapVacationResponseUpdate {
+            subject: Some(None),
+            text_body: Some(Some("away".into())),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            json!({ "subject": null, "textBody": "away" })
+        );
+    }
 }

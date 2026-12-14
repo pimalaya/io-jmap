@@ -16,12 +16,13 @@
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
+//! use io_free::app;
 //! use io_jmap::client::{JmapClientState, JmapRun};
 //! use io_net_std::view::NetView;
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }
@@ -51,7 +52,7 @@ use core::{future::Future, pin::pin};
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
-use io_free::io::Io;
+use io_free::{io::Io, run_traits};
 use io_http::{
     coroutine::Http,
     layer::{HttpLayer, http_layer},
@@ -171,27 +172,14 @@ impl JmapClientState {
     /// A close failing is dropped: io-http's layer forgets the stream and
     /// closes its connection either way.
     async fn close_dropped_sources<V: NetIo>(&mut self, io: Io<V>) {
-        let mut i = 0;
-
-        while let Some(source) = self.sources.get(i) {
-            if source.is_done() {
-                self.sources.swap_remove(i);
-                continue;
-            }
-
-            if !source.is_dropped() {
-                i += 1;
-                continue;
-            }
-
-            let stream = self.sources.swap_remove(i).stream;
+        for stream in jmap_event_source_take_dropped(&mut self.sources) {
             debug!("close the stream of a dropped JMAP event source");
             let _ = self.http.stream_close(io, stream).await;
         }
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The JMAP commands, run blocking on a catalogue.
     ///
     /// Each command lends the layer of its [`JmapClientState`] to one
@@ -851,5 +839,19 @@ io_free::run_traits! {
             let set = jmap_calendar_event_set(IO, &session, &auth, args);
             state.run(io, set).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+
+    use crate::client::{JmapClientState, error::JmapClientError};
+
+    #[test]
+    fn a_command_before_the_session_fails_without_a_request() {
+        let state = JmapClientState::new(SecretString::from("Bearer t"));
+        let err = state.context().unwrap_err();
+        assert!(matches!(err, JmapClientError::MissingSession));
     }
 }
