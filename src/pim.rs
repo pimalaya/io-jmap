@@ -2,9 +2,10 @@
 //!
 //! JMAP as a backend of io-pim's contract: [`JmapPimBackend`] lists the
 //! mailboxes and the envelopes of an account, adds a message to a mailbox
-//! and submits one, writes the flags of messages, over the session
-//! resource and the HTTP connections it keeps between calls, its
-//! credentials resolved through io-pim's secret when the session is read.
+//! and submits one, copies, moves and deletes messages, writes the flags
+//! of messages, over the session resource and the HTTP connections it
+//! keeps between calls, its credentials resolved through io-pim's secret
+//! when the session is read.
 
 use core::{error::Error, iter};
 
@@ -31,8 +32,12 @@ use io_pim::{
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_resolve,
+            pim_mailbox_role,
         },
-        message::{PimMessageAdd, PimSubmit, pim_message_missing},
+        message::{
+            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+        },
     },
     secret::PimSecret,
 };
@@ -222,7 +227,83 @@ impl JmapPimBackend {
         let not_found = || PimError::new(PimErrorCode::MailboxNotFound, text);
         pim_mailbox_resolve(mailbox, listed)?.ok_or_else(not_found)
     }
+
+    /// The emails of `ids` the mailbox of id `mailbox` holds, each with the
+    /// mailboxes holding it, as an `Email/get` tells, JMAP ids naming
+    /// emails account-wide; beside the error of each other id, unreadable
+    /// when its object does not deserialize, else not found.
+    async fn held<V: NetIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+    ) -> Result<(Held, Vec<(Option<String>, PimError)>)> {
+        if ids.is_empty() {
+            return Ok((Held::new(), Vec::new()));
+        }
+
+        let state = self.session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let opts = JmapEmailGetOptions {
+            properties: Some(vec![JmapEmailProperty::Id, JmapEmailProperty::MailboxIds]),
+            ..Default::default()
+        };
+        let asked = Vec::from_iter(ids.iter().map(ToString::to_string));
+        let get = jmap_email_get(HTTP, &session, &auth, asked, opts);
+        let output = state.run(io, get).await.map_err(failed)?;
+        let found = Held::from_iter(output.emails.into_iter().filter_map(|email| {
+            let mailboxes = email.mailbox_ids.unwrap_or_default();
+            let holds = mailboxes.get(mailbox).copied().unwrap_or(false);
+            holds.then_some((email.id?, mailboxes))
+        }));
+
+        let mut unread = unreadable(output.unparsed, PimErrorCode::MessageUnreadable);
+        let mut errors = Vec::new();
+        for id in ids.iter().filter(|id| !found.contains_key(**id)) {
+            match unread
+                .iter()
+                .position(|(other, _)| other.as_deref() == Some(id))
+            {
+                Some(place) => errors.push(unread.swap_remove(place)),
+                None => errors.push(pim_message_missing(id)),
+            }
+        }
+
+        Ok((found, errors))
+    }
+
+    /// Writes `args` (`Email/set`), the `errors` met before it first: how
+    /// many emails it updated or destroyed, beside the error of each one it
+    /// refused, a SetError coded by its type, `notFound` as not found.
+    async fn email_set<V: NetIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+        args: JmapEmailSetArgs,
+        mut errors: Vec<(Option<String>, PimError)>,
+    ) -> Result<PimMessagesDone> {
+        let state = self.session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let set = jmap_email_set(HTTP, &session, &auth, args);
+        let set = state.run(io, set).await.map_err(failed)?;
+        let refused = set.not_updated.iter().chain(&set.not_destroyed);
+        errors.extend(refused.map(|(id, refusal)| {
+            let code = match refusal.type_name() {
+                "notFound" => PimErrorCode::MessageNotFound,
+                _ => set_code(refusal),
+            };
+            let text = jmap_set_item_error_format(refusal);
+            let mut err = PimError::new(code, format!("JMAP server refused the write{text}"));
+            err.sources.push(jmap_text_sanitize(refusal.type_name()));
+            (Some(id.clone()), err)
+        }));
+
+        let count = set.updated.len() + set.destroyed.len();
+        Ok(PimMessagesDone { count, errors })
+    }
 }
+
+/// The emails a mailbox holds, by id, each with the mailboxes holding it.
+type Held = BTreeMap<String, BTreeMap<String, bool>>;
 
 impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for JmapPimBackend {
     /// The mailboxes, their counts kept with `counts`, JMAP answering them
@@ -530,46 +611,14 @@ impl<V: NetIo + Yields<ProcessExec>> PimFlagWrite<V> for JmapPimBackend {
         op: PimFlagOp,
     ) -> Result<PimFlagged> {
         let mailbox = self.resolve(io, mailbox).await?;
-        let state = self.session(io).await?;
-        let (session, auth) = state.context().map_err(failed)?;
-        let opts = JmapEmailGetOptions {
-            properties: Some(vec![JmapEmailProperty::Id, JmapEmailProperty::MailboxIds]),
-            ..Default::default()
-        };
-        let asked = Vec::from_iter(ids.iter().map(ToString::to_string));
-        let get = jmap_email_get(HTTP, &session, &auth, asked, opts);
-        let output = state.run(io, get).await.map_err(failed)?;
-        let held = output.emails.into_iter().filter_map(|email| {
-            let mailboxes = email.mailbox_ids.unwrap_or_default();
-            mailboxes
-                .get(&mailbox)
-                .copied()
-                .unwrap_or(false)
-                .then_some(email.id?)
-        });
-        let found = Vec::from_iter(held);
-
-        let mut unread = unreadable(output.unparsed, PimErrorCode::MessageUnreadable);
-        let mut errors = Vec::new();
-        for id in ids
-            .iter()
-            .filter(|id| !found.iter().any(|found| found == *id))
-        {
-            match unread
-                .iter()
-                .position(|(other, _)| other.as_deref() == Some(id))
-            {
-                Some(place) => errors.push(unread.swap_remove(place)),
-                None => errors.push(pim_message_missing(id)),
-            }
-        }
+        let (found, errors) = self.held(io, &mailbox, ids).await?;
         if found.is_empty() {
             return Ok(PimFlagged { count: 0, errors });
         }
 
         let keywords = Vec::from_iter(flags.iter().map(jmap_keyword));
         let mut args = JmapEmailSetArgs::default();
-        for id in found {
+        for id in found.into_keys() {
             let keywords = keywords.iter();
             match op {
                 PimFlagOp::Add => keywords.for_each(|k| _ = args.set_keyword(&id, k)),
@@ -581,22 +630,109 @@ impl<V: NetIo + Yields<ProcessExec>> PimFlagWrite<V> for JmapPimBackend {
             }
         }
 
-        let set = jmap_email_set(HTTP, &session, &auth, args);
-        let set = state.run(io, set).await.map_err(failed)?;
-        let refused = set.not_updated.iter().chain(&set.not_destroyed);
-        errors.extend(refused.map(|(id, refusal)| {
-            let code = match refusal.type_name() {
-                "notFound" => PimErrorCode::MessageNotFound,
-                _ => set_code(refusal),
-            };
-            let text = jmap_set_item_error_format(refusal);
-            let mut err = PimError::new(code, format!("JMAP server refused the write{text}"));
-            err.sources.push(jmap_text_sanitize(refusal.type_name()));
-            (Some(id.clone()), err)
-        }));
-
-        let count = set.updated.len() + set.destroyed.len();
+        let done = self.email_set(io, args, errors).await?;
+        let (count, errors) = (done.count, done.errors);
         Ok(PimFlagged { count, errors })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMessageCopy<V> for JmapPimBackend {
+    /// Adds the mailbox `to` to the emails of `ids` the mailbox `from`
+    /// holds, both resolved as listed, in one `Email/set`.
+    async fn message_copy(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let from = self.resolve(io, from).await?;
+        let to = self.resolve(io, to).await?;
+        let (found, errors) = self.held(io, &from, ids).await?;
+        if found.is_empty() {
+            return Ok(PimMessagesDone { count: 0, errors });
+        }
+
+        let mut args = JmapEmailSetArgs::default();
+        for id in found.into_keys() {
+            args.add_to_mailbox(id, &to);
+        }
+        self.email_set(io, args, errors).await
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMessageMove<V> for JmapPimBackend {
+    /// Swaps the mailbox `from` for `to` on the emails of `ids` `from`
+    /// holds, both resolved as listed, in one `Email/set`; a move onto
+    /// `from` itself writes nothing, its removal winning over the addition.
+    async fn message_move(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let from = self.resolve(io, from).await?;
+        let to = self.resolve(io, to).await?;
+        let (found, errors) = self.held(io, &from, ids).await?;
+        if found.is_empty() || from == to {
+            let count = found.len();
+            return Ok(PimMessagesDone { count, errors });
+        }
+
+        let mut args = JmapEmailSetArgs::default();
+        for id in found.into_keys() {
+            args.add_to_mailbox(&id, &to);
+            args.remove_from_mailbox(id, &from);
+        }
+        self.email_set(io, args, errors).await
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMessageTrash<V> for JmapPimBackend {
+    /// The mailbox carrying the `trash` role, refused when several do.
+    async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
+        let (listed, _) = self.mailboxes(io).await?;
+        let listed = listed
+            .iter()
+            .map(|m| (m.id.as_deref().unwrap_or_default(), role(m)));
+        pim_mailbox_role(PimMailboxRole::Trash, listed)
+    }
+
+    async fn mailbox_resolve(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        self.resolve(io, mailbox).await
+    }
+
+    /// Takes the emails of `ids` the mailbox holds out of it in one
+    /// `Email/set`: one held there alone destroyed, one held elsewhere too
+    /// only leaving it.
+    async fn message_expunge(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDeleted> {
+        let (found, errors) = self.held(io, mailbox, ids).await?;
+        let done = match found.is_empty() {
+            true => PimMessagesDone { count: 0, errors },
+            false => {
+                let mut args = JmapEmailSetArgs::default();
+                for (id, mailboxes) in found {
+                    let mut others = mailboxes.iter().filter(|(other, _)| *other != mailbox);
+                    match others.any(|(_, held)| *held) {
+                        true => _ = args.remove_from_mailbox(id, mailbox),
+                        false => _ = args.destroy(id),
+                    }
+                }
+                self.email_set(io, args, errors).await?
+            }
+        };
+
+        Ok(PimMessagesDeleted {
+            deletion: PimDeletion::Removed,
+            count: done.count,
+            errors: done.errors,
+        })
     }
 }
 
