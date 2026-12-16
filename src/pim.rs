@@ -1326,3 +1326,453 @@ fn set_code(err: &impl JmapSetItemError) -> PimErrorCode {
 fn backend(text: impl ToString) -> PimError {
     PimError::new(PimErrorCode::Backend, text)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{future::Future, pin::pin};
+
+    use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+
+    use chrono::{DateTime, NaiveDate};
+    use io_free::{
+        buffer::{Handle, ReadBuffer},
+        io::Io,
+        pump::{Pump, PumpState},
+        vocab,
+    };
+    use io_net::{NetAnswer, NetOutput, NetYield};
+    use io_pim::{
+        mail::{
+            envelope::PimEnvelopeList,
+            flag::{PimFlag, PimFlagAdd, PimFlagIana},
+            message::PimMessageGet,
+            search::{PimSearchFilter, PimSearchText},
+            vacation::PimVacationGet,
+        },
+        secret::PimSecret,
+    };
+    use io_process::ProcessExec;
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+    use url::Url;
+
+    use crate::{client::JmapClientState, pim::*, rfc8620::session::JmapSession};
+
+    vocab! {
+        Hand, HandYield, HandOutput {
+            Net(group io_net::net_group),
+            Process(ProcessExec),
+        }
+    }
+
+    const IO: Io<Hand> = Io::new();
+
+    /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
+    /// each read the next of `reads`: its output and what it wrote.
+    fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
+        let coroutine = pin!(coroutine);
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Hand, _, _>::new(coroutine, &mut buffer);
+        let mut reads = VecDeque::from_iter(reads.iter());
+        let mut written = Vec::new();
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                HandYield::Net(NetYield::Connect(_)) => {
+                    answer.reply(HandOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
+                }
+                HandYield::Net(NetYield::Write(params)) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(HandOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                HandYield::Net(NetYield::Read(params)) => {
+                    let chunk = reads.pop_front().map(Vec::as_slice).unwrap_or_default();
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    spare[..chunk.len()].copy_from_slice(chunk);
+                    answer.filled(params.handle, chunk.len());
+                }
+                HandYield::Net(NetYield::Close(_)) => {
+                    answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
+                }
+                _ => panic!("a kept session asks no other request"),
+            }
+        };
+
+        assert!(reads.is_empty(), "{} reads never asked", reads.len());
+        (output, String::from_utf8(written).unwrap())
+    }
+
+    /// The error of a capability expected to fail.
+    fn refusal<T>(result: Result<T>) -> PimError {
+        match result {
+            Ok(_) => panic!("expected a refusal"),
+            Err(err) => err,
+        }
+    }
+
+    /// An HTTP response of `status` carrying `body`.
+    fn http(status: &str, body: &str) -> Vec<u8> {
+        let len = body.len();
+        alloc::format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
+    }
+
+    /// A 200 answering the method calls with `responses`, each a name and
+    /// its arguments, named `c0`, `c1` and so on.
+    fn ok(responses: &[(&str, Value)]) -> Vec<u8> {
+        let responses = responses.iter().enumerate();
+        let responses =
+            responses.map(|(i, (name, args))| json!([name, args, alloc::format!("c{i}")]));
+        let body = json!({
+            "methodResponses": Vec::from_iter(responses),
+            "sessionState": "s",
+        });
+        http("200 OK", &body.to_string())
+    }
+
+    /// A backend over a kept session advertising `capabilities` beside
+    /// mail.
+    fn backend(capabilities: &[&str]) -> JmapPimBackend {
+        let mut advertised = json!({
+            "urn:ietf:params:jmap:core": {},
+            "urn:ietf:params:jmap:mail": {},
+        });
+        let mut primary = json!({ "urn:ietf:params:jmap:mail": "A" });
+        for capability in capabilities {
+            advertised[capability] = json!({});
+            primary[capability] = json!("A");
+        }
+        let session = json!({
+            "username": "alice",
+            "accounts": {},
+            "primaryAccounts": primary,
+            "capabilities": advertised,
+            "apiUrl": "http://jmap.x/api",
+            "downloadUrl": "http://jmap.x/download/{accountId}/{blobId}/{name}",
+            "uploadUrl": "http://jmap.x/upload/{accountId}",
+            "eventSourceUrl": "http://jmap.x/events",
+            "state": "s",
+        });
+        let session: JmapSession = serde_json::from_value(session).unwrap();
+        let mut state = JmapClientState::new(SecretString::from("Bearer t"));
+        state.session = Some(Arc::new(session));
+        state.http.probe = false;
+        let config = JmapPimConfig {
+            server: Url::parse("http://jmap.x/session").unwrap(),
+            alpn: Vec::new(),
+            auth: JmapPimAuth::Bearer(PimSecret::Raw(SecretString::from("t"))),
+            identity_id: None,
+            drafts_mailbox_id: None,
+            sent_mailbox_id: None,
+        };
+        JmapPimBackend {
+            config,
+            session: Some(state),
+        }
+    }
+
+    fn mailboxes() -> (&'static str, Value) {
+        let list = json!([
+            { "id": "m1", "name": "INBOX", "role": "inbox" },
+            { "id": "m2", "name": "Bin", "role": "trash" },
+            { "id": "m3", "name": "Work", "role": "x-custom" },
+        ]);
+        (
+            "Mailbox/get",
+            json!({ "accountId": "A", "state": "s", "list": list, "notFound": [] }),
+        )
+    }
+
+    fn vacation(vacation: Value) -> Vec<u8> {
+        let list = match vacation {
+            Value::Null => json!([]),
+            vacation => json!([vacation]),
+        };
+        let args = json!({ "accountId": "A", "state": "s", "list": list, "notFound": [] });
+        ok(&[("VacationResponse/get", args)])
+    }
+
+    /// A date that does not read as RFC 3339 is kept as the server wrote
+    /// it, any other brought to UTC.
+    #[test]
+    fn vacation_dates_are_brought_to_utc_or_kept_raw() {
+        let mut backend = backend(&[JMAP_VACATION_RESPONSE_CAPABILITY]);
+        let response = vacation(json!({
+            "id": "singleton",
+            "isEnabled": true,
+            "fromDate": "2026-12-24T12:00:00+02:00",
+            "toDate": "after the holidays",
+            "subject": "Away",
+        }));
+        let (got, written) = hand(&[response], backend.vacation_get(IO));
+        assert!(written.contains("VacationResponse/get"));
+        let got = got.unwrap();
+        assert!(got.enabled);
+        assert_eq!(Some("2026-12-24T10:00:00Z"), got.start.as_deref());
+        assert_eq!(Some("after the holidays"), got.end.as_deref());
+        assert_eq!(Some("Away"), got.subject.as_deref());
+
+        let (got, _) = hand(&[vacation(Value::Null)], backend.vacation_get(IO));
+        let got = got.unwrap();
+        assert!(!got.enabled && got.start.is_none() && got.subject.is_none());
+    }
+
+    #[test]
+    fn vacation_without_the_capability_is_refused_before_any_request() {
+        let mut backend = backend(&[]);
+        let (got, written) = hand(&[], backend.vacation_get(IO));
+        assert!(written.is_empty());
+        let err = refusal(got);
+        assert_eq!("unsupported", err.code.name());
+        let text = "Cannot `vacation` over jmap: the server does not advertise \
+            `urn:ietf:params:jmap:vacationresponse`";
+        assert_eq!(text, err.text);
+    }
+
+    #[test]
+    fn a_refused_request_is_coded_by_its_http_status() {
+        let status = |status: &str| {
+            let mut backend = backend(&[JMAP_VACATION_RESPONSE_CAPABILITY]);
+            let (got, _) = hand(&[http(status, "")], backend.vacation_get(IO));
+            refusal(got).code.name()
+        };
+        assert_eq!("permission-denied", status("403 Forbidden"));
+        assert_eq!("rate-limited", status("429 Too Many Requests"));
+        assert_eq!("backend", status("500 Internal Server Error"));
+    }
+
+    #[test]
+    fn a_mailbox_resolves_by_id_name_or_role_else_is_not_found() {
+        let list = |mailbox: &str| {
+            let mut backend = backend(&[]);
+            let run = backend.envelope_list(IO, mailbox, 1, Some(10), false);
+            let (listed, _) = hand(&[ok(&[mailboxes()])], run);
+            listed.err().map(|err| (err.code.name(), err.text))
+        };
+        let text = String::from("Mailbox `Nope` not found");
+        assert_eq!(Some(("mailbox-not-found", text)), list("Nope"));
+    }
+
+    fn get(responses: &[Vec<u8>], mailbox: &str) -> (Result<PimMessage>, String) {
+        let mut backend = backend(&[]);
+        hand(responses, backend.message_get(IO, mailbox, "e1", false))
+    }
+
+    fn email_get(list: Value, not_found: Value) -> Vec<u8> {
+        let args = json!({ "accountId": "A", "state": "s", "list": list, "notFound": not_found });
+        ok(&[("Email/get", args)])
+    }
+
+    #[test]
+    fn a_message_unknown_or_held_elsewhere_is_not_found() {
+        let (got, _) = get(&[email_get(json!([]), json!(["e1"]))], "INBOX");
+        let err = refusal(got);
+        assert_eq!("message-not-found", err.code.name());
+        assert_eq!("Message `e1` not found", err.text);
+
+        let held = json!([{ "id": "e1", "blobId": "b1", "mailboxIds": { "m3": true } }]);
+        let responses = [email_get(held, json!([])), ok(&[mailboxes()])];
+        let (got, _) = get(&responses, "INBOX");
+        let err = refusal(got);
+        assert_eq!("message-not-found", err.code.name());
+        assert_eq!("Message `e1` not found in `INBOX`", err.text);
+    }
+
+    /// A SetError coded by its type, `notFound` as not found.
+    #[test]
+    fn a_flag_write_refused_per_email_is_an_item_error() {
+        let mut backend = backend(&[]);
+        let held = json!([
+            { "id": "e1", "mailboxIds": { "m1": true } },
+            { "id": "e2", "mailboxIds": { "m1": true } },
+            { "id": "e3", "mailboxIds": { "m1": true } },
+        ]);
+        let not_updated = json!({
+            "e2": { "type": "notFound" },
+            "e3": { "type": "forbidden", "description": "read only" },
+        });
+        let set = json!({
+            "accountId": "A",
+            "newState": "s",
+            "updated": { "e1": null },
+            "notUpdated": not_updated,
+        });
+        let responses = [
+            ok(&[mailboxes()]),
+            email_get(held, json!(["e4"])),
+            ok(&[("Email/set", set)]),
+        ];
+        let flags = [PimFlag::from_iana(PimFlagIana::Junk)];
+        let run = backend.flag_add(IO, "inbox", &["e1", "e2", "e3", "e4"], &flags);
+        let (written, sent) = hand(&responses, run);
+        assert!(sent.contains("\"keywords/$junk\":true"), "{sent}");
+
+        let written = written.unwrap();
+        assert_eq!(1, written.count);
+        let errors = Vec::from_iter(written.errors.iter().map(|(id, err)| {
+            let id = String::from(id.as_deref().unwrap_or_default());
+            (id, err.code.name(), err.text.clone())
+        }));
+        let item = |id: &str, code, text: &str| (String::from(id), code, String::from(text));
+        let expected = vec![
+            item(
+                "e4",
+                "message-not-found",
+                "Message not found in the mailbox",
+            ),
+            item(
+                "e2",
+                "message-not-found",
+                "JMAP server refused the write: notFound",
+            ),
+            item(
+                "e3",
+                "permission-denied",
+                "JMAP server refused the write: forbidden: read only",
+            ),
+        ];
+        assert_eq!(expected, errors);
+    }
+
+    /// v3 bug kept: a copy onto the mailbox holding the message sends the
+    /// write anyway and counts what the server says it updated, where a
+    /// move there writes nothing.
+    #[test]
+    fn a_copy_onto_its_own_mailbox_writes_a_move_does_not() {
+        let held = || {
+            email_get(
+                json!([{ "id": "e1", "mailboxIds": { "m1": true } }]),
+                json!([]),
+            )
+        };
+        let set = json!({ "accountId": "A", "newState": "s", "updated": { "e1": null } });
+        let responses = [
+            ok(&[mailboxes()]),
+            ok(&[mailboxes()]),
+            held(),
+            ok(&[("Email/set", set)]),
+        ];
+        let mut backend = backend(&[]);
+        let run = backend.message_copy(IO, "INBOX", "inbox", &["e1"]);
+        let (copied, sent) = hand(&responses, run);
+        assert!(sent.contains("\"mailboxIds/m1\":true"), "{sent}");
+        assert_eq!(1, copied.unwrap().count);
+
+        let responses = [ok(&[mailboxes()]), ok(&[mailboxes()]), held()];
+        let run = backend.message_move(IO, "INBOX", "m1", &["e1", "e2"]);
+        let (moved, sent) = hand(&responses, run);
+        assert!(!sent.contains("Email/set"));
+        let moved = moved.unwrap();
+        assert_eq!((1, 1), (moved.count, moved.errors.len()));
+    }
+
+    fn filter(filter: &PimSearchFilter, root: bool) -> (Value, usize) {
+        let mut checks = Vec::new();
+        let lowered = email_filter(filter, root.then_some(&mut checks));
+        (serde_json::to_value(lowered).unwrap(), checks.len())
+    }
+
+    fn word(text: &str) -> PimSearchText {
+        let text = String::from(text);
+        PimSearchText {
+            text,
+            phrase: false,
+            prefix: false,
+        }
+    }
+
+    fn day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()
+    }
+
+    /// JMAP dates read the `receivedAt`: on the chain of `and` from the
+    /// root a day widens to its earliest instant in any offset, rechecked
+    /// on the `sentAt`; under `or` or `not` it reads the UTC day.
+    #[test]
+    fn a_date_widens_on_the_root_chain_and_reads_utc_elsewhere() {
+        use PimSearchFilter as Q;
+
+        let on = Q::Date(day());
+        let after = json!({ "after": "2026-11-23T10:00:00Z" });
+        assert_eq!((after, 1), filter(&on, true));
+        let utc = json!({ "after": "2026-11-24T00:00:00Z", "before": "2026-11-25T00:00:00Z" });
+        assert_eq!((utc, 0), filter(&on, false));
+
+        let before = Q::BeforeDate(day());
+        assert_eq!((json!({}), 1), filter(&before, true));
+        let since = json!({ "after": "2026-11-24T10:00:00Z" });
+        assert_eq!((since, 1), filter(&Q::AfterDate(day()), true));
+
+        let at = DateTime::parse_from_rfc3339("2026-11-24T12:00:00+02:00").unwrap();
+        let instant = json!({ "after": "2026-11-24T10:00:00Z" });
+        assert_eq!((instant, 1), filter(&Q::AfterInstant(at), true));
+        let either = Q::Or(Box::new(Q::AfterInstant(at)), Box::new(Q::Attachment));
+        let either_json = json!({
+            "operator": "OR",
+            "conditions": [{ "after": "2026-11-24T10:00:00Z" }, { "hasAttachment": true }],
+        });
+        assert_eq!((either_json, 0), filter(&either, true));
+    }
+
+    #[test]
+    fn addresses_flags_and_texts_lower_to_their_conditions() {
+        use PimSearchFilter as Q;
+
+        let address = json!({
+            "operator": "OR",
+            "conditions": [{ "from": "bob" }, { "to": "bob" }, { "cc": "bob" }, { "bcc": "bob" }],
+        });
+        assert_eq!((address, 0), filter(&Q::Address(word("bob")), true));
+        let junk = Q::Flag(PimFlag::from_raw("Junk"));
+        assert_eq!((json!({ "hasKeyword": "$junk" }), 0), filter(&junk, true));
+        let negated = Q::Not(Box::new(Q::Body(word("hi"))));
+        let negated_json = json!({ "operator": "NOT", "conditions": [{ "body": "hi" }] });
+        assert_eq!((negated_json, 0), filter(&negated, true));
+    }
+
+    /// v3 bug kept: `mid:` lowers to `NOT` of an empty condition, which
+    /// matches nothing.
+    #[test]
+    fn a_message_id_matches_nothing() {
+        let mid = PimSearchFilter::MessageId(String::from("a@b"));
+        let nothing = json!({ "operator": "NOT", "conditions": [{}] });
+        assert_eq!((nothing, 0), filter(&mid, true));
+    }
+
+    #[test]
+    fn a_keyword_is_lowercase_with_a_dollar_unless_custom() {
+        let keyword = |raw: &str| jmap_keyword(&PimFlag::from_raw(raw));
+        assert_eq!("$seen", keyword("\\Seen"));
+        assert_eq!("$draft", keyword("draft"));
+        assert_eq!("$mdnsent", keyword("$MDNSent"));
+        assert_eq!("$notjunk", keyword("NotJunk"));
+        assert_eq!("Work", keyword("Work"));
+        assert_eq!(NaiveDate::MAX, next_day(NaiveDate::MAX));
+    }
+
+    #[test]
+    fn an_envelope_reads_the_sent_at_and_the_keywords_set() {
+        let email = json!({
+            "id": "e1",
+            "keywords": { "$seen": true, "$flagged": false, "work": true },
+            "messageId": ["", "<m@x>"],
+            "inReplyTo": ["a@x"],
+            "sentAt": " 2026-11-24T12:00:00+02:00 ",
+            "receivedAt": "2026-11-25T00:00:00Z",
+            "from": [{ "name": "Bob", "email": "bob@x" }],
+        });
+        let envelope = envelope(serde_json::from_value(email).unwrap());
+        assert_eq!("e1", envelope.id);
+        assert_eq!(Some("m@x"), envelope.message_id.as_deref());
+        assert_eq!(vec!["a@x"], envelope.in_reply_to);
+        let flags = Vec::from_iter(envelope.flags.iter().map(|flag| flag.raw.as_str()));
+        assert_eq!(vec!["$seen", "work"], flags);
+        let date = envelope.date.unwrap().to_rfc3339();
+        assert_eq!("2026-11-24T12:00:00+02:00", date);
+        assert_eq!(Some("Bob"), envelope.from[0].name.as_deref());
+    }
+}
