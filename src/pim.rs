@@ -1533,6 +1533,39 @@ mod tests {
         assert_eq!(text, err.text);
     }
 
+    /// A session read for a caller sends HTTP Basic as standard padded
+    /// base64 and offers the configured ALPN protocols alone.
+    #[test]
+    fn a_session_read_sends_basic_padded_and_the_configured_alpn() {
+        let mut backend = backend(&[]);
+        backend.session = None;
+        backend.config.alpn = vec![String::from("h2")];
+        backend.config.auth = JmapPimAuth::Basic {
+            username: String::from("user"),
+            password: PimSecret::Raw(SecretString::from("pa\u{e9}ss")),
+        };
+        let session = json!({
+            "username": "user",
+            "accounts": {},
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "A" },
+            "capabilities": { "urn:ietf:params:jmap:core": {} },
+            "apiUrl": "http://jmap.x/api",
+            "downloadUrl": "http://jmap.x/download/{accountId}/{blobId}/{name}",
+            "uploadUrl": "http://jmap.x/upload/{accountId}",
+            "eventSourceUrl": "http://jmap.x/events",
+            "state": "s",
+        });
+        let reads = [http("200 OK", &session.to_string())];
+        let (got, written) = hand(&reads, backend.session(IO));
+        assert_eq!(["h2"], got.unwrap().http.alpn.as_slice());
+        let header = "authorization: Basic dXNlcjpwYcOpc3M=\r\n";
+        assert!(
+            written
+                .to_ascii_lowercase()
+                .contains(&header.to_ascii_lowercase())
+        );
+    }
+
     #[test]
     fn a_refused_request_is_coded_by_its_http_status() {
         let status = |status: &str| {
