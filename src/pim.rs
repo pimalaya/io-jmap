@@ -30,7 +30,7 @@ use io_pim::{
         header::pim_message_id,
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
-            PimMailboxRole, PimMailboxes,
+            PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_resolve,
         },
         message::{PimMessageAdd, PimSubmit},
     },
@@ -214,35 +214,12 @@ impl JmapPimBackend {
         mailbox: &str,
     ) -> Result<String> {
         let (listed, _) = self.mailboxes(io).await?;
-        if listed.iter().any(|m| m.id.as_deref() == Some(mailbox)) {
-            return Ok(mailbox.to_string());
-        }
-
-        let ids = |keep: &dyn Fn(&JmapMailbox) -> bool| {
-            let kept = listed.iter().filter(|m| keep(m));
-            Vec::from_iter(kept.filter_map(|m| m.id.clone()))
-        };
-        let named = ids(&|m| m.name.as_deref() == Some(mailbox));
-        let known = PimMailboxRole::known(mailbox);
-        let roled = ids(&|m| known.is_some() && role(m) == known);
-
-        match (named.as_slice(), roled.as_slice()) {
-            ([id], _) | ([], [id]) => Ok(id.clone()),
-            ([], []) => Err(PimError::new(
-                PimErrorCode::MailboxNotFound,
-                format!("Mailbox `{mailbox}` not found"),
-            )),
-            ([], ids) => Err(backend(format!(
-                "Several mailboxes carry the `{role}` role ({}): pass the mailbox id, or set \
-                `mailbox.alias.{role}` in your configuration",
-                ids.join(", "),
-                role = known.map_or("", PimMailboxRole::name),
-            ))),
-            (ids, _) => Err(backend(format!(
-                "Several mailboxes are named `{mailbox}` ({}): pass the mailbox id",
-                ids.join(", ")
-            ))),
-        }
+        let listed = listed
+            .iter()
+            .filter_map(|m| Some((m.id.as_deref()?, m.name.as_deref(), role(m))));
+        let text = format!("Mailbox `{mailbox}` not found");
+        let not_found = || PimError::new(PimErrorCode::MailboxNotFound, text);
+        pim_mailbox_resolve(mailbox, listed)?.ok_or_else(not_found)
     }
 }
 
@@ -290,23 +267,17 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for JmapPimBackend {
         let mut output = self.mailbox_set(io, args).await?;
 
         if let Some(err) = output.not_created.remove("new") {
-            let format = jmap_set_item_error_format(&err);
-            let refused = set_refusal(
-                format!("Create JMAP mailbox `{name}` error{format}"),
-                err.type_name(),
-            );
+            let refused = set_refusal(&format!("Create JMAP mailbox `{name}`"), &err);
             let sibling = self.mailboxes(io).await.is_ok_and(|(listed, _)| {
                 let named = |m: &JmapMailbox| m.name.as_deref() == Some(name);
                 listed.iter().any(|m| named(m) && m.parent_id == parent)
             });
-            return Err(match sibling {
-                true => PimError {
-                    code: PimErrorCode::MailboxDuplicate,
-                    text: format!("Cannot create mailbox `{name}`: it exists already"),
-                    sources: vec![refused.text],
-                },
-                false => refused,
-            });
+            if !sibling {
+                return Err(refused);
+            }
+            let mut duplicate = pim_mailbox_duplicate(name, None);
+            duplicate.sources.push(refused.text);
+            return Err(duplicate);
         }
 
         let id = output.created.remove("new").and_then(|mailbox| mailbox.id);
@@ -335,11 +306,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for JmapPimBackend {
 
         match self.mailbox_set(io, args).await?.not_updated.get(&id) {
             None => Ok((Some(id), name.to_string())),
-            Some(err) => {
-                let format = jmap_set_item_error_format(err);
-                let text = format!("Rename JMAP mailbox `{id}` error{format}");
-                Err(set_refusal(text, err.type_name()))
-            }
+            Some(err) => Err(set_refusal(&format!("Rename JMAP mailbox `{id}`"), err)),
         }
     }
 }
@@ -358,11 +325,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for JmapPimBackend {
 
         match self.mailbox_set(io, args).await?.not_destroyed.get(&id) {
             None => Ok(id),
-            Some(err) => {
-                let format = jmap_set_item_error_format(err);
-                let text = format!("Delete JMAP mailbox `{id}` error{format}");
-                Err(set_refusal(text, err.type_name()))
-            }
+            Some(err) => Err(set_refusal(&format!("Delete JMAP mailbox `{id}`"), err)),
         }
     }
 }
@@ -437,12 +400,9 @@ impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for JmapPimBackend {
     /// each configured, else the first listed, by role for the mailboxes.
     /// The server reads the envelope off the header.
     async fn submit(&mut self, io: Io<V>, message: &[u8]) -> Result<()> {
-        let config = &self.config;
-        let identity = config.identity_id.clone();
-        let (mut drafts, mut sent) = (
-            config.drafts_mailbox_id.clone(),
-            config.sent_mailbox_id.clone(),
-        );
+        let identity = self.config.identity_id.clone();
+        let mut drafts = self.config.drafts_mailbox_id.clone();
+        let mut sent = self.config.sent_mailbox_id.clone();
         let state = self.session(io).await?;
         let (session, auth) = state.context().map_err(failed)?;
 
@@ -491,12 +451,8 @@ impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for JmapPimBackend {
         };
         let send = jmap_email_send(HTTP, &session, &auth, params);
         let send = async { Ok::<_, JmapClientError>(send.await) };
-        state
-            .run(io, send)
-            .await
-            .map_err(failed)?
-            .map_err(refused)?;
-        Ok(())
+        let sent = state.run(io, send).await.map_err(failed)?;
+        sent.map(|_| ()).map_err(refused)
     }
 }
 
@@ -534,11 +490,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for JmapPimBackend {
             JmapEmailImported::Created(id) => return Ok(id),
             JmapEmailImported::Existing(id) => id,
             JmapEmailImported::Refused(err) => {
-                let text = format!(
-                    "Import JMAP message error{}",
-                    jmap_set_item_error_format(&err)
-                );
-                return Err(set_refusal(text, err.type_name()));
+                return Err(set_refusal("Import JMAP message", &err));
             }
             JmapEmailImported::Missing => {
                 return Err(backend("Email/import did not create the imported email"));
@@ -579,11 +531,9 @@ async fn upload<V: NetIo>(
 ) -> Result<String> {
     let (session, auth) = state.context().map_err(failed)?;
     let account = session.primary_account_id_for(JMAP_MAIL_CAPABILITY);
-    let url = session.resolve_upload_url(&account).map_err(|err| {
-        let mut invalid = backend("Resolved JMAP upload URL is invalid");
-        invalid.sources.push(err.to_string());
-        invalid
-    })?;
+    let text = "Resolved JMAP upload URL is invalid";
+    let url = session.resolve_upload_url(&account);
+    let url = url.map_err(|err| backend(err).wrap(PimErrorCode::Backend, text))?;
     let upload = jmap_blob_upload(HTTP, &auth, &url, "message/rfc822", message.to_vec());
     Ok(state.run(io, upload).await.map_err(failed)?.blob_id)
 }
@@ -601,21 +551,17 @@ fn envelope(email: JmapEmail) -> PimEnvelope {
     };
     let message_ids = email.message_id.unwrap_or_default();
     let in_reply_to = email.in_reply_to.unwrap_or_default();
+    let date = |date: String| DateTime::parse_from_rfc3339(date.trim()).ok();
 
     PimEnvelope {
         id: email.id.unwrap_or_default(),
         message_id: message_ids.iter().find_map(|id| pim_message_id(id)),
-        in_reply_to: in_reply_to
-            .iter()
-            .filter_map(|id| pim_message_id(id))
-            .collect(),
+        in_reply_to: Vec::from_iter(in_reply_to.iter().filter_map(|id| pim_message_id(id))),
         flags: pim_flags(flags),
         subject: email.subject,
         from: addresses(email.from),
         to: addresses(email.to),
-        date: email
-            .sent_at
-            .and_then(|date| DateTime::parse_from_rfc3339(date.trim()).ok()),
+        date: email.sent_at.and_then(date),
         size: email.size,
         has_attachment: email.has_attachment,
     }
@@ -625,9 +571,11 @@ fn envelope(email: JmapEmail) -> PimEnvelope {
 /// `code`, what the deserialization said as its source.
 fn unreadable(objects: Vec<JmapUnparsed>, code: PimErrorCode) -> Vec<(Option<String>, PimError)> {
     let errors = objects.into_iter().map(|object| {
-        let mut err = PimError::new(code, "Cannot read the object the JMAP server answered");
-        err.sources.push(jmap_text_sanitize(&object.error));
-        (object.id, err)
+        let err = PimError::new(code, jmap_text_sanitize(&object.error));
+        (
+            object.id,
+            err.wrap(code, "Cannot read the object the JMAP server answered"),
+        )
     });
     errors.collect()
 }
@@ -681,24 +629,26 @@ fn refused(err: JmapEmailSendError) -> PimError {
         JmapEmailSendError::Refused(JmapEmailSubmissionSetItemError::InvalidRecipients {
             ..
         }) => PimError::new(PimErrorCode::RecipientRefused, err.to_string()),
-        JmapEmailSendError::ImportRefused(ref item) => {
-            set_refusal(err.to_string(), item.type_name())
-        }
-        JmapEmailSendError::Refused(ref item) => set_refusal(err.to_string(), item.type_name()),
+        JmapEmailSendError::ImportRefused(item) => set_refusal("Import JMAP message", &item),
+        JmapEmailSendError::Refused(item) => set_refusal("Submit JMAP message", &item),
         _ => PimError::caused(PimErrorCode::Backend, &err),
     }
 }
 
-/// The refusal of a write worded `text`, coded by its SetError `kind`
-/// (RFC 8620 section 5.3): `forbidden`, `overQuota`, `rateLimit`.
-fn set_refusal(text: String, kind: &str) -> PimError {
-    let code = match kind {
+/// The refusal of a write, worded `<what> error` and the SetError, coded
+/// by its type (RFC 8620 section 5.3): `forbidden`, `overQuota`,
+/// `rateLimit`.
+fn set_refusal(what: &str, err: &impl JmapSetItemError) -> PimError {
+    let code = match err.type_name() {
         "forbidden" => PimErrorCode::PermissionDenied,
         "overQuota" => PimErrorCode::QuotaExceeded,
         "rateLimit" => PimErrorCode::RateLimited,
         _ => PimErrorCode::Backend,
     };
-    PimError::new(code, text)
+    PimError::new(
+        code,
+        format!("{what} error{}", jmap_set_item_error_format(err)),
+    )
 }
 
 /// A failure the server gave no reason for, under `backend`.
