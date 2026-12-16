@@ -1,11 +1,11 @@
 //! # PIM
 //!
 //! JMAP as a backend of io-pim's contract: [`JmapPimBackend`] lists the
-//! mailboxes and the envelopes of an account, adds a message to a mailbox
-//! and submits one, copies, moves and deletes messages, writes the flags
-//! of messages, over the session resource and the HTTP connections it
-//! keeps between calls, its credentials resolved through io-pim's secret
-//! when the session is read.
+//! mailboxes and the envelopes of an account, reads a message, adds one to
+//! a mailbox and submits one, copies, moves and deletes messages, writes
+//! the flags of messages, over the session resource and the HTTP
+//! connections it keeps between calls, its credentials resolved through
+//! io-pim's secret when the session is read.
 
 use core::{error::Error, iter};
 
@@ -27,7 +27,7 @@ use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
-        flag::{PimFlag, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
+        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::pim_message_id,
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
@@ -35,8 +35,8 @@ use io_pim::{
             pim_mailbox_role,
         },
         message::{
-            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
         },
     },
     secret::PimSecret,
@@ -48,6 +48,7 @@ use url::Url;
 use crate::{
     client::{JmapClientState, error::JmapClientError},
     rfc8620::{
+        blob_download::{JmapBlobDownloadError, jmap_blob_download},
         blob_upload::{JmapBlobUploadError, jmap_blob_upload},
         error::{
             JmapMethodError, JmapSetItemError, jmap_set_item_error_format, jmap_text_sanitize,
@@ -475,6 +476,83 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for JmapPimBackend {
     }
 }
 
+impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for JmapPimBackend {
+    /// An `Email/get` of the email's blob, mailboxes and keywords, which
+    /// the mailbox, by id else resolved as listed, must hold, JMAP ids
+    /// naming emails account-wide; then its blob downloaded. With `seen`,
+    /// `$seen` set by an `Email/set`, a refusal of it left unread.
+    async fn message_get(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        id: &str,
+        seen: bool,
+    ) -> Result<PimMessage> {
+        let state = self.session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let properties = vec![
+            JmapEmailProperty::BlobId,
+            JmapEmailProperty::MailboxIds,
+            JmapEmailProperty::Keywords,
+        ];
+        let opts = JmapEmailGetOptions {
+            properties: Some(properties),
+            ..Default::default()
+        };
+        let get = jmap_email_get(HTTP, &session, &auth, vec![id.to_string()], opts);
+        let output = state.run(io, get).await.map_err(failed)?;
+        let Some(email) = output.emails.into_iter().next() else {
+            let (code, text) = match output.unparsed.is_empty() {
+                true => (
+                    PimErrorCode::MessageNotFound,
+                    format!("Message `{id}` not found"),
+                ),
+                false => (
+                    PimErrorCode::MessageUnreadable,
+                    format!(
+                        "Cannot read message `{id}`: its Email/get object does not deserialize"
+                    ),
+                ),
+            };
+            return Err(PimError::new(code, text));
+        };
+
+        let mailboxes = email.mailbox_ids.unwrap_or_default();
+        let held = |mailbox: &str| mailboxes.get(mailbox).copied().unwrap_or(false);
+        if !held(mailbox) && !held(&self.resolve(io, mailbox).await?) {
+            let text = format!("Message `{id}` not found in `{mailbox}`");
+            return Err(PimError::new(PimErrorCode::MessageNotFound, text));
+        }
+
+        let text = "Email/get response did not include a blobId";
+        let blob_id = email.blob_id.ok_or_else(|| backend(text))?;
+        let keywords = email.keywords.unwrap_or_default().into_iter();
+        let keywords =
+            keywords.filter_map(|(keyword, set)| set.then(|| PimFlag::from_raw(keyword)));
+        let mut flags = Vec::from_iter(keywords);
+
+        let state = self.session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let account = session.primary_account_id_for(JMAP_MAIL_CAPABILITY);
+        let url = session.resolve_download_url(&account, &blob_id, "message.eml", "message/rfc822");
+        let text = "Resolved JMAP download URL is invalid";
+        let url = url.map_err(|err| backend(err).wrap(PimErrorCode::Backend, text))?;
+        let download = jmap_blob_download(HTTP, &auth, &url, state.max_blob_len);
+        let raw = state.run(io, download).await.map_err(failed)?;
+
+        if seen {
+            let seen = PimFlag::from_iana(PimFlagIana::Seen);
+            let mut args = JmapEmailSetArgs::default();
+            args.set_keyword(id, jmap_keyword(&seen));
+            self.email_set(io, args, Vec::new()).await?;
+            flags.push(seen);
+        }
+
+        let flags = pim_flags(flags);
+        Ok(PimMessage { raw, flags })
+    }
+}
+
 impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for JmapPimBackend {
     /// Refused when the session lacks the submission capability (RFC 8621
     /// section 7); else uploaded and sent by io-jmap's send under the
@@ -816,6 +894,7 @@ fn failed(err: JmapClientError) -> PimError {
         JmapClientError::Send(err) => Some(err),
         JmapClientError::SessionGet(err) => Some(err),
         JmapClientError::BlobUpload(err) => Some(err),
+        JmapClientError::BlobDownload(err) => Some(err),
         _ => None,
     };
     let status = |cause: &(dyn Error + 'static)| {
@@ -828,6 +907,9 @@ fn failed(err: JmapClientError) -> PimError {
             return Some(*status);
         }
         if let Some(JmapBlobUploadError::HttpStatus(status)) = cause.downcast_ref() {
+            return Some(*status);
+        }
+        if let Some(JmapBlobDownloadError::HttpStatus(status)) = cause.downcast_ref() {
             return Some(*status);
         }
         let forbidden = matches!(
