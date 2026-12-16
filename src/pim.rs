@@ -76,7 +76,7 @@ use crate::{
         },
         identity::get::jmap_identity_get,
         mailbox::{
-            JmapMailbox,
+            JmapMailbox, JmapMailboxRole,
             get::jmap_mailbox_get,
             set::{
                 JmapMailboxCreate, JmapMailboxSetArgs, JmapMailboxSetOutput, JmapMailboxUpdate,
@@ -182,10 +182,8 @@ impl JmapPimBackend {
         }
     }
 
-    /// Every mailbox (`Mailbox/get`), sorted as RFC 8621 section 2.1 has
-    /// clients show them, by `sortOrder` then name, the server's order
-    /// changing from one of its runs to the next; and each object that
-    /// does not deserialize.
+    /// Every mailbox (`Mailbox/get`), in the server's order, and each
+    /// object that does not deserialize.
     async fn mailboxes<V: NetIo + Yields<ProcessExec>>(
         &mut self,
         io: Io<V>,
@@ -193,10 +191,7 @@ impl JmapPimBackend {
         let state = self.session(io).await?;
         let (session, auth) = state.context().map_err(failed)?;
         let get = jmap_mailbox_get(HTTP, &session, &auth, Default::default());
-        let mut output = state.run(io, get).await.map_err(failed)?;
-        output
-            .mailboxes
-            .sort_by(|a, b| (a.sort_order, &a.name).cmp(&(b.sort_order, &b.name)));
+        let output = state.run(io, get).await.map_err(failed)?;
         Ok((output.mailboxes, output.unparsed))
     }
 
@@ -590,9 +585,9 @@ impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for JmapPimBackend {
 
         if drafts.is_none() || sent.is_none() {
             for mailbox in self.mailboxes(io).await?.0 {
-                match role(&mailbox) {
-                    Some(PimMailboxRole::Drafts) if drafts.is_none() => drafts = mailbox.id,
-                    Some(PimMailboxRole::Sent) if sent.is_none() => sent = mailbox.id,
+                match mailbox.role {
+                    Some(JmapMailboxRole::Drafts) if drafts.is_none() => drafts = mailbox.id,
+                    Some(JmapMailboxRole::Sent) if sent.is_none() => sent = mailbox.id,
                     _ => {}
                 }
             }
@@ -823,10 +818,10 @@ pub fn jmap_keyword(flag: &PimFlag) -> String {
     }
 }
 
-/// The role of a mailbox, `None` for one no registry knows.
+/// The role of a mailbox, one no registry knows kept as spelled.
 fn role(mailbox: &JmapMailbox) -> Option<PimMailboxRole> {
     let role = mailbox.role.as_ref()?;
-    PimMailboxRole::known(&role.to_string())
+    Some(PimMailboxRole::parse(&role.to_string()))
 }
 
 /// Uploads `message` as a `message/rfc822` blob, giving its id.
