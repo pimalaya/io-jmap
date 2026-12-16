@@ -88,7 +88,8 @@
 //! coroutines, the `Foo/set` patches built from a conversion, the
 //! extension traits and their state, and io-free, io-net, io-http's
 //! `client` feature, log and secrecy. The crate builds no host and picks
-//! no TLS provider: the application's catalogue does.
+//! no TLS provider: the application's catalogue does. `pim` adds the
+//! [`pim`] module, the client bound to io-pim's contract.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -154,6 +155,9 @@ pub mod calendars;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod rfc8620;
 pub mod rfc8621;
 pub mod rfc9610;

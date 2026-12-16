@@ -62,7 +62,7 @@ use serde_json::value::RawValue;
 use crate::{
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{JmapMethodError, write_described, write_properties},
+        error::{JmapMethodError, jmap_set_item_error, write_described, write_properties},
         send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
@@ -198,6 +198,17 @@ pub enum JmapEmailImportItemError {
     },
 }
 
+jmap_set_item_error!(JmapEmailImportItemError {
+    AlreadyExists => "alreadyExists",
+    InvalidEmail => "invalidEmail",
+    NotFound => "notFound",
+    InvalidProperties => "invalidProperties",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    TooLarge => "tooLarge",
+    RateLimit => "rateLimit",
+});
+
 impl fmt::Display for JmapEmailImportItemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -256,6 +267,37 @@ pub struct JmapEmailImportOutput {
     pub created: BTreeMap<String, JmapEmail>,
     /// The failed imports, keyed by client id.
     pub not_created: BTreeMap<String, JmapEmailImportItemError>,
+}
+
+impl JmapEmailImportOutput {
+    /// What the import keyed `key` gave, a refusal read first.
+    pub fn imported(mut self, key: &str) -> JmapEmailImported {
+        match self.not_created.remove(key) {
+            Some(JmapEmailImportItemError::AlreadyExists { existing_id, .. }) => {
+                JmapEmailImported::Existing(existing_id)
+            }
+            Some(err) => JmapEmailImported::Refused(err),
+            None => match self.created.remove(key) {
+                Some(email) => JmapEmailImported::Created(email.id),
+                None => JmapEmailImported::Missing,
+            },
+        }
+    }
+}
+
+/// What the import of one message gave
+/// ([`JmapEmailImportOutput::imported`]).
+#[derive(Clone, Debug)]
+pub enum JmapEmailImported {
+    /// The email it created, with its id when the server named it.
+    Created(Option<String>),
+    /// The email holding the same bytes already, which a server forbidding
+    /// duplicates names on `alreadyExists` (RFC 8621 §4.8).
+    Existing(String),
+    /// The SetError the server refused the import with.
+    Refused(JmapEmailImportItemError),
+    /// The answer names the import neither created nor refused.
+    Missing,
 }
 
 /// Imports uploaded RFC 5322 messages into mailboxes (`Email/import`).

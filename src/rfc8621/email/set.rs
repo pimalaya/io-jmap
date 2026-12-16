@@ -53,7 +53,7 @@ use serde_json::Value;
 use crate::{
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{write_described, write_properties},
+        error::{jmap_set_item_error, write_described, write_properties},
         send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
@@ -186,6 +186,21 @@ pub enum JmapEmailSetItemError {
         description: Option<String>,
     },
 }
+
+jmap_set_item_error!(JmapEmailSetItemError {
+    TooManyKeywords => "tooManyKeywords",
+    TooManyMailboxes => "tooManyMailboxes",
+    BlobNotFound => "blobNotFound",
+    NotFound => "notFound",
+    InvalidPatch => "invalidPatch",
+    WillDestroy => "willDestroy",
+    InvalidProperties => "invalidProperties",
+    Singleton => "singleton",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    TooLarge => "tooLarge",
+    RateLimit => "rateLimit",
+});
 
 impl fmt::Display for JmapEmailSetItemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

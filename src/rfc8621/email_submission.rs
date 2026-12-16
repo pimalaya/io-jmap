@@ -8,7 +8,7 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use serde::{Deserialize, Serialize};
 
-use crate::rfc8620::error::{write_described, write_properties};
+use crate::rfc8620::error::{jmap_set_item_error, write_described, write_properties};
 
 #[cfg(feature = "client")]
 pub mod cancel;
@@ -16,6 +16,8 @@ pub mod cancel;
 pub mod get;
 #[cfg(feature = "client")]
 pub mod query;
+#[cfg(feature = "client")]
+pub mod send;
 #[cfg(feature = "client")]
 pub mod set;
 
@@ -123,6 +125,23 @@ pub enum JmapEmailSubmissionSetItemError {
         description: Option<String>,
     },
 }
+
+jmap_set_item_error!(JmapEmailSubmissionSetItemError {
+    TooManyRecipients => "tooManyRecipients",
+    NoRecipients => "noRecipients",
+    InvalidRecipients => "invalidRecipients",
+    ForbiddenMailFrom => "forbiddenMailFrom",
+    ForbiddenFrom => "forbiddenFrom",
+    ForbiddenToSend => "forbiddenToSend",
+    CannotUnsendMessage => "cannotUnsendMessage",
+    InvalidEmail => "invalidEmail",
+    TooLarge => "tooLarge",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    RateLimit => "rateLimit",
+    NotFound => "notFound",
+    InvalidProperties => "invalidProperties",
+});
 
 impl fmt::Display for JmapEmailSubmissionSetItemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

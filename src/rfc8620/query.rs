@@ -147,6 +147,21 @@ pub struct JmapQueryOutput {
     pub limit: Option<u64>,
 }
 
+/// Whether a page follows page `page` (1-indexed) of `size` items of a
+/// `Foo/query` (RFC 8620 §5.5): below its `total` when the server computed
+/// it, else while the page came back full (`listed` items); never for a
+/// page size of 0.
+pub fn jmap_query_page_follows(total: Option<u64>, listed: usize, page: u64, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+
+    match total {
+        Some(total) => page.max(1).saturating_mul(size) < total,
+        None => listed as u64 >= size,
+    }
+}
+
 /// Sends a single-call `Foo/query` and decodes its response (RFC 8620
 /// §5.5).
 pub async fn jmap_query<V: Yields<HttpSend>, F: Serialize, S: Serialize>(
