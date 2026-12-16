@@ -1,7 +1,8 @@
 //! # PIM
 //!
 //! JMAP as a backend of io-pim's contract: [`JmapPimBackend`] lists the
-//! mailboxes and the envelopes of an account, reads a message, adds one to
+//! mailboxes and the envelopes of an account, searches them, reads a
+//! message, adds one to
 //! a mailbox and submits one, copies, moves and deletes messages, writes
 //! the flags of messages, over the session resource and the HTTP
 //! connections it keeps between calls, its credentials resolved through
@@ -19,14 +20,14 @@ use alloc::{
 };
 
 use base64_codec::codec::Base64Codec;
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeDelta};
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::Http;
 use io_net::NetIo;
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
-        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
+        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelopes_page},
         flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::pim_message_id,
         mailbox::{
@@ -38,6 +39,7 @@ use io_pim::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
         },
+        search::{PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSortKey, PimSearchText},
     },
     secret::PimSecret,
 };
@@ -53,6 +55,7 @@ use crate::{
         error::{
             JmapMethodError, JmapSetItemError, jmap_set_item_error_format, jmap_text_sanitize,
         },
+        filter::JmapFilter,
         get::JmapUnparsed,
         query::jmap_query_page_follows,
         send::JmapSendError,
@@ -88,6 +91,20 @@ use crate::{
 
 /// The vocabulary the coroutines run with inside the HTTP layer.
 const HTTP: Io<Http> = Io::new();
+
+/// The `Email/get` properties of an envelope.
+const ENVELOPE_PROPERTIES: [JmapEmailProperty; 10] = [
+    JmapEmailProperty::Id,
+    JmapEmailProperty::Keywords,
+    JmapEmailProperty::Subject,
+    JmapEmailProperty::From,
+    JmapEmailProperty::To,
+    JmapEmailProperty::SentAt,
+    JmapEmailProperty::Size,
+    JmapEmailProperty::HasAttachment,
+    JmapEmailProperty::MessageId,
+    JmapEmailProperty::InReplyTo,
+];
 
 /// The JMAP account: the session resource, the protocols an `https`
 /// connection offers through ALPN, how every request authenticates, and
@@ -439,18 +456,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for JmapPimBackend {
             position: size.map(|size| u64::from(page - 1) * u64::from(size)),
             limit: size.map(u64::from),
             calculate_total: true,
-            properties: Some(vec![
-                JmapEmailProperty::Id,
-                JmapEmailProperty::Keywords,
-                JmapEmailProperty::Subject,
-                JmapEmailProperty::From,
-                JmapEmailProperty::To,
-                JmapEmailProperty::SentAt,
-                JmapEmailProperty::Size,
-                JmapEmailProperty::HasAttachment,
-                JmapEmailProperty::MessageId,
-                JmapEmailProperty::InReplyTo,
-            ]),
+            properties: Some(ENVELOPE_PROPERTIES.to_vec()),
             ..Default::default()
         };
 
@@ -467,6 +473,110 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for JmapPimBackend {
             more,
             total: output.total,
             errors: unreadable(output.unparsed, PimErrorCode::MessageUnreadable),
+        })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for JmapPimBackend {
+    /// The `Email/query` of [`PimEnvelopeList`] under the search's filter,
+    /// in its order, the newest `sentAt` first without one, no total. JMAP
+    /// dates read the `receivedAt`, the search's the `sentAt`: a date on
+    /// the chain of `and` from the root widens to its day's earliest
+    /// instant in any offset and is rechecked on the fetched `sentAt`,
+    /// the page then cut client-side, its item errors on the first page
+    /// alone; under `or` or `not` it reads the `receivedAt`. A message id
+    /// matches nothing.
+    async fn envelope_search(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        search: &PimSearch<'_>,
+        page: u32,
+        size: Option<u32>,
+        _attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let state = self.session(io).await?;
+        let scope = condition(JmapEmailFilter {
+            in_mailbox: Some(mailbox),
+            ..Default::default()
+        });
+        let mut checks = Vec::new();
+        let filter = match search.filter {
+            Some(filter) => JmapFilter::and(vec![scope, email_filter(filter, Some(&mut checks))]),
+            None => scope,
+        };
+        let sort = search.sort.map(|sort| JmapEmailComparator {
+            property: match sort.key {
+                PimSearchSortKey::Date => JmapEmailSortProperty::SentAt,
+                PimSearchSortKey::From => JmapEmailSortProperty::From,
+                PimSearchSortKey::Subject => JmapEmailSortProperty::Subject,
+            },
+            is_ascending: Some(!sort.descending),
+            collation: None,
+            keyword: None,
+        });
+        let sort = sort.unwrap_or(JmapEmailComparator {
+            property: JmapEmailSortProperty::SentAt,
+            is_ascending: Some(false),
+            collation: None,
+            keyword: None,
+        });
+
+        let checked = !checks.is_empty();
+        let window = size.filter(|_| !checked);
+        let position = |size: u32| u64::from(page.max(1) - 1).saturating_mul(u64::from(size));
+        let query = JmapEmailQueryOptions {
+            filter: Some(filter),
+            sort: Some(vec![sort]),
+            position: window.map(position),
+            limit: window.map(u64::from),
+            calculate_total: !checked,
+            properties: Some(ENVELOPE_PROPERTIES.to_vec()),
+            ..Default::default()
+        };
+
+        let (session, auth) = state.context().map_err(failed)?;
+        let query = jmap_email_query(HTTP, &session, &auth, query);
+        let output = state.run(io, query).await.map_err(failed)?;
+        let listed = output.emails.len() + output.unparsed.len() + output.not_found.len();
+        let more = size.is_some_and(|size| {
+            jmap_query_page_follows(output.total, listed, page.into(), size.into())
+        });
+        let envelopes = Vec::from_iter(output.emails.into_iter().map(envelope));
+        let mut errors = unreadable(output.unparsed, PimErrorCode::MessageUnreadable);
+        if !checked {
+            let total = None;
+            return Ok(PimEnvelopes {
+                envelopes,
+                more,
+                total,
+                errors,
+            });
+        }
+
+        let envelopes = envelopes.into_iter().filter(|envelope| {
+            let Some(sent) = envelope.date else {
+                return false;
+            };
+            checks.iter().all(|check| match check {
+                Check::Date(day) => sent.date_naive() == *day,
+                Check::AfterDate(day) => sent.date_naive() > *day,
+                Check::BeforeDate(day) => sent.date_naive() < *day,
+                Check::AfterInstant(instant) => sent > *instant,
+                Check::BeforeInstant(instant) => sent < *instant,
+            })
+        });
+        let (envelopes, more) = pim_envelopes_page(Vec::from_iter(envelopes), page, size);
+        if page > 1 {
+            errors.clear();
+        }
+
+        Ok(PimEnvelopes {
+            envelopes,
+            more,
+            total: None,
+            errors,
         })
     }
 }
@@ -816,6 +926,186 @@ pub fn jmap_keyword(flag: &PimFlag) -> String {
         Some(iana) => format!("${}", PimFlag::from_iana(iana).raw[1..].to_lowercase()),
         None => flag.raw.clone(),
     }
+}
+
+/// A date clause rechecked on the fetched `sentAt`.
+enum Check {
+    /// Sent on that day.
+    Date(NaiveDate),
+    /// Sent after that day.
+    AfterDate(NaiveDate),
+    /// Sent before that day.
+    BeforeDate(NaiveDate),
+    /// Sent after that instant.
+    AfterInstant(DateTime<FixedOffset>),
+    /// Sent before that instant.
+    BeforeInstant(DateTime<FixedOffset>),
+}
+
+/// One filter condition.
+fn condition(filter: JmapEmailFilter) -> JmapFilter<JmapEmailFilter> {
+    JmapFilter::Condition(filter)
+}
+
+/// The JMAP filter of a search filter. With `checks`, on the chain of
+/// `and` from the root, a date widens to its day's earliest instant in
+/// any offset and pushes its [`Check`]; without, it reads the
+/// `receivedAt`.
+fn email_filter(
+    filter: &PimSearchFilter,
+    mut checks: Option<&mut Vec<Check>>,
+) -> JmapFilter<JmapEmailFilter> {
+    use PimSearchFilter as Q;
+
+    let text = |text: &PimSearchText| Some(text.text.clone());
+    match filter {
+        Q::And(left, right) => JmapFilter::and(vec![
+            email_filter(left, checks.as_deref_mut()),
+            email_filter(right, checks),
+        ]),
+        Q::Or(left, right) => {
+            JmapFilter::or(vec![email_filter(left, None), email_filter(right, None)])
+        }
+        Q::Not(inner) => JmapFilter::not(vec![email_filter(inner, None)]),
+        Q::Text(pattern) => condition(JmapEmailFilter {
+            text: text(pattern),
+            ..Default::default()
+        }),
+        Q::From(pattern) => condition(JmapEmailFilter {
+            from: text(pattern),
+            ..Default::default()
+        }),
+        Q::To(pattern) => condition(JmapEmailFilter {
+            to: text(pattern),
+            ..Default::default()
+        }),
+        Q::Cc(pattern) => condition(JmapEmailFilter {
+            cc: text(pattern),
+            ..Default::default()
+        }),
+        Q::Bcc(pattern) => condition(JmapEmailFilter {
+            bcc: text(pattern),
+            ..Default::default()
+        }),
+        Q::Address(pattern) => JmapFilter::or(vec![
+            condition(JmapEmailFilter {
+                from: text(pattern),
+                ..Default::default()
+            }),
+            condition(JmapEmailFilter {
+                to: text(pattern),
+                ..Default::default()
+            }),
+            condition(JmapEmailFilter {
+                cc: text(pattern),
+                ..Default::default()
+            }),
+            condition(JmapEmailFilter {
+                bcc: text(pattern),
+                ..Default::default()
+            }),
+        ]),
+        Q::Subject(pattern) => condition(JmapEmailFilter {
+            subject: text(pattern),
+            ..Default::default()
+        }),
+        Q::Body(pattern) => condition(JmapEmailFilter {
+            body: text(pattern),
+            ..Default::default()
+        }),
+        Q::Flag(flag) => condition(JmapEmailFilter {
+            has_keyword: Some(jmap_keyword(flag)),
+            ..Default::default()
+        }),
+        Q::Attachment => condition(JmapEmailFilter {
+            has_attachment: Some(true),
+            ..Default::default()
+        }),
+        Q::MessageId(_) => JmapFilter::not(vec![condition(JmapEmailFilter::default())]),
+        Q::Date(day) => match checks {
+            Some(checks) => {
+                checks.push(Check::Date(*day));
+                condition(JmapEmailFilter {
+                    after: Some(earliest_start(*day)),
+                    ..Default::default()
+                })
+            }
+            None => condition(JmapEmailFilter {
+                after: Some(utc_midnight(*day)),
+                before: Some(utc_midnight(next_day(*day))),
+                ..Default::default()
+            }),
+        },
+        Q::AfterDate(day) => match checks {
+            Some(checks) => {
+                checks.push(Check::AfterDate(*day));
+                condition(JmapEmailFilter {
+                    after: Some(earliest_start(next_day(*day))),
+                    ..Default::default()
+                })
+            }
+            None => condition(JmapEmailFilter {
+                after: Some(utc_midnight(next_day(*day))),
+                ..Default::default()
+            }),
+        },
+        Q::BeforeDate(day) => match checks {
+            Some(checks) => {
+                checks.push(Check::BeforeDate(*day));
+                condition(JmapEmailFilter::default())
+            }
+            None => condition(JmapEmailFilter {
+                before: Some(utc_midnight(*day)),
+                ..Default::default()
+            }),
+        },
+        Q::AfterInstant(instant) => {
+            if let Some(checks) = checks {
+                checks.push(Check::AfterInstant(*instant));
+            }
+            condition(JmapEmailFilter {
+                after: Some(utc_instant(instant)),
+                ..Default::default()
+            })
+        }
+        Q::BeforeInstant(instant) => match checks {
+            Some(checks) => {
+                checks.push(Check::BeforeInstant(*instant));
+                condition(JmapEmailFilter::default())
+            }
+            None => condition(JmapEmailFilter {
+                before: Some(utc_instant(instant)),
+                ..Default::default()
+            }),
+        },
+    }
+}
+
+/// The day after `date`, `date` itself at the end of the calendar.
+fn next_day(date: NaiveDate) -> NaiveDate {
+    date.succ_opt().unwrap_or(date)
+}
+
+/// The midnight of `date` in UTC, as a JMAP UTCDate.
+fn utc_midnight(date: NaiveDate) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T00:00:00Z",
+        date.year(),
+        date.month(),
+        date.day()
+    )
+}
+
+/// An instant as a JMAP UTCDate.
+fn utc_instant(instant: &DateTime<FixedOffset>) -> String {
+    instant.naive_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// The first instant of `date` in any offset, UTC+14:00 being the
+/// easternmost: 10:00 UTC the day before.
+fn earliest_start(date: NaiveDate) -> String {
+    let start = date.and_time(NaiveTime::MIN) - TimeDelta::hours(14);
+    start.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// The role of a mailbox, one no registry knows kept as spelled.
