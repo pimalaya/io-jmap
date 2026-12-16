@@ -2,9 +2,9 @@
 //!
 //! JMAP as a backend of io-pim's contract: [`JmapPimBackend`] lists the
 //! mailboxes and the envelopes of an account, adds a message to a mailbox
-//! and submits one, over the session resource and the HTTP connections it
-//! keeps between calls, its credentials resolved through io-pim's secret
-//! when the session is read.
+//! and submits one, writes the flags of messages, over the session
+//! resource and the HTTP connections it keeps between calls, its
+//! credentials resolved through io-pim's secret when the session is read.
 
 use core::{error::Error, iter};
 
@@ -26,13 +26,13 @@ use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
-        flag::{PimFlag, pim_flags},
+        flag::{PimFlag, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::pim_message_id,
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_resolve,
         },
-        message::{PimMessageAdd, PimSubmit},
+        message::{PimMessageAdd, PimSubmit, pim_message_missing},
     },
     secret::PimSecret,
 };
@@ -56,6 +56,7 @@ use crate::{
         JMAP_MAIL_CAPABILITY,
         email::{
             JmapEmail, JmapEmailAddress, JmapEmailProperty,
+            get::{JmapEmailGetOptions, jmap_email_get},
             import::{JmapEmailImportArgs, JmapEmailImported, jmap_email_import},
             query::{
                 JmapEmailComparator, JmapEmailFilter, JmapEmailQueryOptions, JmapEmailSortProperty,
@@ -471,10 +472,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for JmapPimBackend {
         let mailbox = self.resolve(io, mailbox).await?;
         let state = self.session(io).await?;
         let blob_id = upload(io, state, message).await?;
-        let keywords = Vec::from_iter(flags.iter().map(|flag| match flag.iana {
-            Some(iana) => format!("${}", PimFlag::from_iana(iana).raw[1..].to_lowercase()),
-            None => flag.raw.clone(),
-        }));
+        let keywords = Vec::from_iter(flags.iter().map(jmap_keyword));
         let import = JmapEmailImportArgs {
             blob_id,
             mailbox_ids: BTreeMap::from([(mailbox.clone(), true)]),
@@ -514,6 +512,100 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for JmapPimBackend {
             (None, false) => Err(backend(unfiled)),
             (None, true) => Ok(Some(id)),
         }
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimFlagWrite<V> for JmapPimBackend {
+    /// Writes `flags` as keywords on the emails of `ids` the mailbox,
+    /// resolved as listed, holds, as an `Email/get` of their mailboxes
+    /// tells, JMAP ids naming emails account-wide; then one `Email/set`.
+    /// An email it could not read or did not update is an item error, a
+    /// SetError coded by its type, `notFound` as not found.
+    async fn flag_write(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+        flags: &[PimFlag],
+        op: PimFlagOp,
+    ) -> Result<PimFlagged> {
+        let mailbox = self.resolve(io, mailbox).await?;
+        let state = self.session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let opts = JmapEmailGetOptions {
+            properties: Some(vec![JmapEmailProperty::Id, JmapEmailProperty::MailboxIds]),
+            ..Default::default()
+        };
+        let asked = Vec::from_iter(ids.iter().map(ToString::to_string));
+        let get = jmap_email_get(HTTP, &session, &auth, asked, opts);
+        let output = state.run(io, get).await.map_err(failed)?;
+        let held = output.emails.into_iter().filter_map(|email| {
+            let mailboxes = email.mailbox_ids.unwrap_or_default();
+            mailboxes
+                .get(&mailbox)
+                .copied()
+                .unwrap_or(false)
+                .then_some(email.id?)
+        });
+        let found = Vec::from_iter(held);
+
+        let mut unread = unreadable(output.unparsed, PimErrorCode::MessageUnreadable);
+        let mut errors = Vec::new();
+        for id in ids
+            .iter()
+            .filter(|id| !found.iter().any(|found| found == *id))
+        {
+            match unread
+                .iter()
+                .position(|(other, _)| other.as_deref() == Some(id))
+            {
+                Some(place) => errors.push(unread.swap_remove(place)),
+                None => errors.push(pim_message_missing(id)),
+            }
+        }
+        if found.is_empty() {
+            return Ok(PimFlagged { count: 0, errors });
+        }
+
+        let keywords = Vec::from_iter(flags.iter().map(jmap_keyword));
+        let mut args = JmapEmailSetArgs::default();
+        for id in found {
+            let keywords = keywords.iter();
+            match op {
+                PimFlagOp::Add => keywords.for_each(|k| _ = args.set_keyword(&id, k)),
+                PimFlagOp::Remove => keywords.for_each(|k| _ = args.unset_keyword(&id, k)),
+                PimFlagOp::Set => {
+                    let keywords = keywords.map(|k| (k.clone(), true));
+                    args.replace_keywords(id, keywords.collect());
+                }
+            }
+        }
+
+        let set = jmap_email_set(HTTP, &session, &auth, args);
+        let set = state.run(io, set).await.map_err(failed)?;
+        let refused = set.not_updated.iter().chain(&set.not_destroyed);
+        errors.extend(refused.map(|(id, refusal)| {
+            let code = match refusal.type_name() {
+                "notFound" => PimErrorCode::MessageNotFound,
+                _ => set_code(refusal),
+            };
+            let text = jmap_set_item_error_format(refusal);
+            let mut err = PimError::new(code, format!("JMAP server refused the write{text}"));
+            err.sources.push(jmap_text_sanitize(refusal.type_name()));
+            (Some(id.clone()), err)
+        }));
+
+        let count = set.updated.len() + set.destroyed.len();
+        Ok(PimFlagged { count, errors })
+    }
+}
+
+/// The JMAP keyword of a flag (RFC 8621 section 4.1.1): an IANA one in
+/// lowercase, `$` first, any other as spelled.
+pub fn jmap_keyword(flag: &PimFlag) -> String {
+    match flag.iana {
+        Some(iana) => format!("${}", PimFlag::from_iana(iana).raw[1..].to_lowercase()),
+        None => flag.raw.clone(),
     }
 }
 
@@ -639,16 +731,21 @@ fn refused(err: JmapEmailSendError) -> PimError {
 /// by its type (RFC 8620 section 5.3): `forbidden`, `overQuota`,
 /// `rateLimit`.
 fn set_refusal(what: &str, err: &impl JmapSetItemError) -> PimError {
-    let code = match err.type_name() {
+    PimError::new(
+        set_code(err),
+        format!("{what} error{}", jmap_set_item_error_format(err)),
+    )
+}
+
+/// The code of a SetError, by its type: `forbidden`, `overQuota`,
+/// `rateLimit`, else `backend`.
+fn set_code(err: &impl JmapSetItemError) -> PimErrorCode {
+    match err.type_name() {
         "forbidden" => PimErrorCode::PermissionDenied,
         "overQuota" => PimErrorCode::QuotaExceeded,
         "rateLimit" => PimErrorCode::RateLimited,
         _ => PimErrorCode::Backend,
-    };
-    PimError::new(
-        code,
-        format!("{what} error{}", jmap_set_item_error_format(err)),
-    )
+    }
 }
 
 /// A failure the server gave no reason for, under `backend`.
