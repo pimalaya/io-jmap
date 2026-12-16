@@ -717,6 +717,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "848722f8fb6e2c7f164f23470d9618d25ae5f33dda3c85982b5a5093f10603e8"
 dependencies = [
  "encoding_rs",
+ "memchr",
  "quoted-printable-codec",
  "simd-cpu",
 ]

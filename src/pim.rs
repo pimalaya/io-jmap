@@ -28,7 +28,10 @@ use io_pim::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
         flag::{PimFlag, pim_flags},
         header::pim_message_id,
-        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        mailbox::{
+            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailboxRole, PimMailboxes,
+        },
         message::{PimMessageAdd, PimSubmit},
     },
     secret::PimSecret,
@@ -65,7 +68,14 @@ use crate::{
             send::{JmapEmailSendError, JmapEmailSendParams, jmap_email_send},
         },
         identity::get::jmap_identity_get,
-        mailbox::{JmapMailbox, get::jmap_mailbox_get},
+        mailbox::{
+            JmapMailbox,
+            get::jmap_mailbox_get,
+            set::{
+                JmapMailboxCreate, JmapMailboxSetArgs, JmapMailboxSetOutput, JmapMailboxUpdate,
+                jmap_mailbox_set,
+            },
+        },
     },
 };
 
@@ -183,6 +193,18 @@ impl JmapPimBackend {
         Ok((output.mailboxes, output.unparsed))
     }
 
+    /// Creates, updates and destroys mailboxes (`Mailbox/set`).
+    async fn mailbox_set<V: NetIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+        args: JmapMailboxSetArgs,
+    ) -> Result<JmapMailboxSetOutput> {
+        let state = self.session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let set = jmap_mailbox_set(HTTP, &session, &auth, args);
+        state.run(io, set).await.map_err(failed)
+    }
+
     /// The id of the mailbox listed under the id `mailbox`, else the name,
     /// else the role; `mailbox-not-found` when none is, an error naming
     /// the ids when several carry the name or the role.
@@ -239,6 +261,109 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for JmapPimBackend {
         let errors = unreadable(unparsed, PimErrorCode::MailboxUnreadable);
         let mailboxes = mailboxes.collect();
         Ok(PimMailboxes { mailboxes, errors })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for JmapPimBackend {
+    /// Creates `name` at the top or under `parent`, resolved as listed. No
+    /// two siblings share a name (RFC 8621 section 2), so a refusal while
+    /// one holds `name` is `mailbox-duplicate`.
+    async fn mailbox_create(
+        &mut self,
+        io: Io<V>,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<(Option<String>, String)> {
+        let parent = match parent {
+            Some(parent) => Some(self.resolve(io, parent).await?),
+            None => None,
+        };
+        let mailbox = JmapMailboxCreate {
+            name: Some(name.to_string()),
+            parent_id: parent.clone(),
+            ..Default::default()
+        };
+        let args = JmapMailboxSetArgs {
+            create: Some(BTreeMap::from([(String::from("new"), mailbox)])),
+            ..Default::default()
+        };
+        let mut output = self.mailbox_set(io, args).await?;
+
+        if let Some(err) = output.not_created.remove("new") {
+            let format = jmap_set_item_error_format(&err);
+            let refused = set_refusal(
+                format!("Create JMAP mailbox `{name}` error{format}"),
+                err.type_name(),
+            );
+            let sibling = self.mailboxes(io).await.is_ok_and(|(listed, _)| {
+                let named = |m: &JmapMailbox| m.name.as_deref() == Some(name);
+                listed.iter().any(|m| named(m) && m.parent_id == parent)
+            });
+            return Err(match sibling {
+                true => PimError {
+                    code: PimErrorCode::MailboxDuplicate,
+                    text: format!("Cannot create mailbox `{name}`: it exists already"),
+                    sources: vec![refused.text],
+                },
+                false => refused,
+            });
+        }
+
+        let id = output.created.remove("new").and_then(|mailbox| mailbox.id);
+        let text = format!("JMAP server created mailbox `{name}` without naming its id");
+        Ok((Some(id.ok_or_else(|| backend(text))?), name.to_string()))
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for JmapPimBackend {
+    /// Renames the mailbox, resolved as listed, its parent and id kept.
+    async fn mailbox_rename(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        name: &str,
+    ) -> Result<(Option<String>, String)> {
+        let id = self.resolve(io, mailbox).await?;
+        let patch = JmapMailboxUpdate {
+            name: Some(name.to_string()),
+            ..Default::default()
+        };
+        let args = JmapMailboxSetArgs {
+            update: Some(BTreeMap::from([(id.clone(), patch)])),
+            ..Default::default()
+        };
+
+        match self.mailbox_set(io, args).await?.not_updated.get(&id) {
+            None => Ok((Some(id), name.to_string())),
+            Some(err) => {
+                let format = jmap_set_item_error_format(err);
+                let text = format!("Rename JMAP mailbox `{id}` error{format}");
+                Err(set_refusal(text, err.type_name()))
+            }
+        }
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for JmapPimBackend {
+    /// Destroys the mailbox, resolved as listed, with its messages
+    /// (`onDestroyRemoveEmails`), one also elsewhere staying there (RFC
+    /// 8621 section 2.5).
+    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        let id = self.resolve(io, mailbox).await?;
+        let args = JmapMailboxSetArgs {
+            destroy: Some(vec![id.clone()]),
+            on_destroy_remove_emails: Some(true),
+            ..Default::default()
+        };
+
+        match self.mailbox_set(io, args).await?.not_destroyed.get(&id) {
+            None => Ok(id),
+            Some(err) => {
+                let format = jmap_set_item_error_format(err);
+                let text = format!("Delete JMAP mailbox `{id}` error{format}");
+                Err(set_refusal(text, err.type_name()))
+            }
+        }
     }
 }
 

@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{write_described, write_properties},
+        error::{jmap_set_item_error, write_described, write_properties},
         send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
@@ -183,6 +183,20 @@ pub enum JmapMailboxSetItemError {
         description: Option<String>,
     },
 }
+
+jmap_set_item_error!(JmapMailboxSetItemError {
+    MailboxHasChild => "mailboxHasChild",
+    MailboxHasEmail => "mailboxHasEmail",
+    NotFound => "notFound",
+    InvalidPatch => "invalidPatch",
+    WillDestroy => "willDestroy",
+    InvalidProperties => "invalidProperties",
+    Singleton => "singleton",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    TooLarge => "tooLarge",
+    RateLimit => "rateLimit",
+});
 
 impl fmt::Display for JmapMailboxSetItemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
