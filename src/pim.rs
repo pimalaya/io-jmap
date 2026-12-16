@@ -2,11 +2,11 @@
 //!
 //! JMAP as a backend of io-pim's contract: [`JmapPimBackend`] lists the
 //! mailboxes and the envelopes of an account, searches them, reads a
-//! message, adds one to
-//! a mailbox and submits one, copies, moves and deletes messages, writes
-//! the flags of messages, over the session resource and the HTTP
-//! connections it keeps between calls, its credentials resolved through
-//! io-pim's secret when the session is read.
+//! message, adds one to a mailbox and submits one, copies, moves and
+//! deletes messages, writes the flags of messages, reads and changes the
+//! auto-reply, over the session resource and the HTTP connections it keeps
+//! between calls, its credentials resolved through io-pim's secret when
+//! the session is read.
 
 use core::{error::Error, iter};
 
@@ -20,7 +20,7 @@ use alloc::{
 };
 
 use base64_codec::codec::Base64Codec;
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeDelta};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeDelta, Utc};
 use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::Http;
 use io_net::NetIo;
@@ -40,6 +40,9 @@ use io_pim::{
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
         },
         search::{PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchSortKey, PimSearchText},
+        vacation::{
+            PimVacation, PimVacationGet, PimVacationPatch, PimVacationSet, pim_vacation_date,
+        },
     },
     secret::PimSecret,
 };
@@ -85,6 +88,11 @@ use crate::{
                 JmapMailboxCreate, JmapMailboxSetArgs, JmapMailboxSetOutput, JmapMailboxUpdate,
                 jmap_mailbox_set,
             },
+        },
+        vacation_response::{
+            JMAP_VACATION_RESPONSE_CAPABILITY,
+            get::jmap_vacation_response_get,
+            set::{JmapVacationResponseUpdate, jmap_vacation_response_set},
         },
     },
 };
@@ -312,6 +320,22 @@ impl JmapPimBackend {
 
         let count = set.updated.len() + set.destroyed.len();
         Ok(PimMessagesDone { count, errors })
+    }
+
+    /// The kept session, refused under `unsupported` when it does not
+    /// advertise the auto-reply (RFC 8621 section 8).
+    async fn vacation_session<V: NetIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+    ) -> Result<&mut JmapClientState> {
+        let state = self.session(io).await?;
+        let capabilities = state.session.as_ref().map(|session| &session.capabilities);
+        if !capabilities.is_some_and(|c| c.contains_key(JMAP_VACATION_RESPONSE_CAPABILITY)) {
+            let text = "Cannot `vacation` over jmap: the server does not advertise \
+                `urn:ietf:params:jmap:vacationresponse`";
+            return Err(PimError::new(PimErrorCode::Unsupported, text));
+        }
+        Ok(state)
     }
 }
 
@@ -916,6 +940,53 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageTrash<V> for JmapPimBackend {
             count: done.count,
             errors: done.errors,
         })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimVacationGet<V> for JmapPimBackend {
+    /// The auto-reply (`VacationResponse/get`), off with nothing set when
+    /// the server holds none, its dates brought to UTC.
+    async fn vacation_get(&mut self, io: Io<V>) -> Result<PimVacation> {
+        let state = self.vacation_session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let get = jmap_vacation_response_get(HTTP, &session, &auth);
+        let output = state.run(io, get).await.map_err(failed)?;
+        let Some(vacation) = output.vacation_response else {
+            return Ok(PimVacation::default());
+        };
+
+        let date = |value: String| match DateTime::parse_from_rfc3339(&value) {
+            Ok(date) => pim_vacation_date(date.with_timezone(&Utc)),
+            Err(_) => value,
+        };
+        Ok(PimVacation {
+            enabled: vacation.is_enabled,
+            start: vacation.from_date.map(date),
+            end: vacation.to_date.map(date),
+            subject: vacation.subject,
+            text: vacation.text_body,
+            html: vacation.html_body,
+        })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimVacationSet<V> for JmapPimBackend {
+    /// Updates what `patch` names (`VacationResponse/set`), then reads the
+    /// auto-reply again.
+    async fn vacation_set(&mut self, io: Io<V>, patch: PimVacationPatch) -> Result<PimVacation> {
+        let state = self.vacation_session(io).await?;
+        let (session, auth) = state.context().map_err(failed)?;
+        let update = JmapVacationResponseUpdate {
+            is_enabled: patch.enabled,
+            from_date: patch.start.map(|date| date.map(pim_vacation_date)),
+            to_date: patch.end.map(|date| date.map(pim_vacation_date)),
+            subject: patch.subject,
+            text_body: patch.text,
+            html_body: patch.html,
+        };
+        let set = jmap_vacation_response_set(HTTP, &session, &auth, update);
+        state.run(io, set).await.map_err(failed)?;
+        self.vacation_get(io).await
     }
 }
 
