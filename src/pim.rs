@@ -7,6 +7,10 @@
 //! auto-reply, over the session resource and the HTTP connections it keeps
 //! between calls, its secret asked of the host when the session is
 //! read.
+//!
+//! It declares what it serves, each capability with its level and its
+//! note (io-pim's `PimCapabilities`), and its session resource is read
+//! before a command (`PimSession`).
 
 use core::{error::Error, iter};
 
@@ -25,6 +29,10 @@ use io_free::io::Io;
 use io_http::coroutine::Http;
 use io_net::NetIo;
 use io_pim::{
+    capability::{
+        PimCapabilities, PimCapability as C, PimSearchOption as O,
+        PimSupport::{self, Full, None as Not, Partial, Server},
+    },
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelopes_page},
@@ -45,6 +53,7 @@ use io_pim::{
         },
     },
     secret::{PimSecretForget, PimSecretGet, PimSecretIo, PimSecretKey},
+    session::PimSession,
 };
 use secrecy::ExposeSecret;
 use url::Url;
@@ -98,6 +107,12 @@ use crate::{
 
 /// The vocabulary the coroutines run with inside the HTTP layer.
 const HTTP: Io<Http> = Io::new();
+
+/// Where the text clauses differ.
+const TEXT: &str = "text as the server defines `text` and the header conditions (RFC 8621 section 4.4.1), often a substring, a prefix sent as its stem and a phrase as one string";
+
+/// Where the date clauses differ.
+const DATE: &str = "under `or` or `not`, compared with the received date rather than `Date:`";
 
 /// The `Email/get` properties of an envelope.
 const ENVELOPE_PROPERTIES: [JmapEmailProperty; 10] = [
@@ -342,6 +357,92 @@ impl JmapPimBackend {
 
 /// The emails a mailbox holds, by id, each with the mailboxes holding it.
 type Held = BTreeMap<String, BTreeMap<String, bool>>;
+
+/// JMAP (RFC 8620, RFC 8621).
+impl PimCapabilities for JmapPimBackend {
+    const CAPABILITIES: &'static [(C, PimSupport)] = &[
+        (C::MailboxList, Full),
+        (C::EnvelopeList, Full),
+        (C::MessageRead, Full),
+        (C::AttachmentList, Full),
+        (C::MessageMove, Full),
+        (C::FlagsSeen, Full),
+        (C::FlagsFlagged, Full),
+        (C::Search(O::Text), Partial(TEXT)),
+        (C::Search(O::Title), Partial(TEXT)),
+        (C::Search(O::Body), Partial(TEXT)),
+        (C::Search(O::From), Partial(TEXT)),
+        (C::Search(O::To), Partial(TEXT)),
+        (C::Search(O::Cc), Partial(TEXT)),
+        (C::Search(O::Bcc), Partial(TEXT)),
+        (C::Search(O::With), Partial(TEXT)),
+        (C::Search(O::IsRead), Full),
+        (C::Search(O::IsFlagged), Full),
+        (C::Search(O::IsAnswered), Full),
+        (C::Search(O::IsDraft), Full),
+        (C::Search(O::Tag), Full),
+        (C::Search(O::HasAttachment), Full),
+        (C::Search(O::Date), Partial(DATE)),
+        (C::Search(O::DateInstant), Partial(DATE)),
+        (
+            C::Search(O::Mid),
+            Not("io-jmap has no `header` condition yet"),
+        ),
+        (C::Search(O::SortNewestFirst), Full),
+        (C::Search(O::SortOldestFirst), Full),
+        (C::Search(O::SortTitle), Full),
+        (C::Search(O::SortSender), Full),
+        (
+            C::Search(O::SortRelevance),
+            Not("no ranking without an index; a pimdir store's index ranks"),
+        ),
+        (C::MailboxCreate, Full),
+        (C::MailboxRename, Full),
+        (
+            C::MailboxDelete,
+            Partial(
+                "a message also in another mailbox stays there, JMAP holding one message in several",
+            ),
+        ),
+        (C::FlagsImportant, Full),
+        (C::FlagsJunk, Full),
+        (
+            C::Vacation,
+            Server(
+                "needs `urn:ietf:params:jmap:vacationresponse` in the session (RFC 8621 section 8)",
+            ),
+        ),
+        (
+            C::EnvelopeSearch,
+            Partial(
+                "text matches as the server defines `text` and the header conditions (RFC 8621 section 4.4.1)",
+            ),
+        ),
+        (C::MessageAdd, Full),
+        (
+            C::MessageCopy,
+            Partial(
+                "the message is added to the target mailbox rather than duplicated, so both share flags, and deleting one deletes both",
+            ),
+        ),
+        (C::MessageRemove, Full),
+        (C::MessageTrash, Full),
+        (C::FlagsAnswered, Full),
+        (C::FlagsDraft, Full),
+        (
+            C::Submit,
+            Server("needs `urn:ietf:params:jmap:submission` in the session (RFC 8621 section 7)"),
+        ),
+        (C::SubmitCopy, Full),
+    ];
+}
+
+impl<V: NetIo + PimSecretIo> PimSession<V> for JmapPimBackend {
+    /// The kept session, else one read ([`Self::session`]).
+    async fn session_open(&mut self, io: Io<V>) -> Result<()> {
+        self.session(io).await.map(drop)
+    }
+}
 
 impl<V: NetIo + PimSecretIo> PimMailboxList<V> for JmapPimBackend {
     /// The mailboxes, their counts kept with `counts`, JMAP answering them

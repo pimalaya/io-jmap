@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `client::IO`, the vocabulary token every client method runs with.
 - Added `JmapClient::max_blob_len` and `context`, provided methods of the trait pair: the bound of `blob_download` (io-http's `HTTP_DEFAULT_MAX_BODY_LEN` unless an implementation sets its own), and the session, shared, with a copy of the credential, which a method's coroutine borrows.
 - Added `JmapClientError::http_send_error`, the `HttpSendError` an exchange failed with, found through the source chain: a caller tells a network failure (and a connection never opened, `Connect`, from one lost, `Net`) from a refusal whatever the method. A request refused before any byte of it was sent (`HttpSendError::is_refused`: an unsupported scheme, a URL with no host, a head that cannot be serialised) gives `None`.
+- Added to the `pim` feature the declarations of io-pim's `apps-only-declare`: `JmapPimBackend` implements `PimCapabilities` (the rows of what JMAP serves of the contract, each with its level and note) and `PimSession` (the session resource read before a command), so that io-pim's `pim_backends!` delegates every capability to it.
 
 ### Fixed
 
