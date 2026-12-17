@@ -5,8 +5,8 @@
 //! message, adds one to a mailbox and submits one, copies, moves and
 //! deletes messages, writes the flags of messages, reads and changes the
 //! auto-reply, over the session resource and the HTTP connections it keeps
-//! between calls, its credentials resolved through io-pim's secret when
-//! the session is read.
+//! between calls, its secret asked of the host when the session is
+//! read.
 
 use core::{error::Error, iter};
 
@@ -21,7 +21,7 @@ use alloc::{
 
 use base64_codec::codec::Base64Codec;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeDelta, Utc};
-use io_free::{io::Io, vocab::Yields};
+use io_free::io::Io;
 use io_http::coroutine::Http;
 use io_net::NetIo;
 use io_pim::{
@@ -44,9 +44,8 @@ use io_pim::{
             PimVacation, PimVacationGet, PimVacationPatch, PimVacationSet, pim_vacation_date,
         },
     },
-    secret::PimSecret,
+    secret::{PimSecretForget, PimSecretGet, PimSecretIo, PimSecretKey},
 };
-use io_process::ProcessExec;
 use secrecy::ExposeSecret;
 use url::Url;
 
@@ -137,15 +136,15 @@ pub struct JmapPimConfig {
 /// OAuth 2.0 bearer token (RFC 6750), or HTTP Basic (RFC 7617).
 pub enum JmapPimAuth {
     /// A header value sent as is.
-    Header(PimSecret),
+    Header(PimSecretKey),
     /// An OAuth 2.0 bearer token.
-    Bearer(PimSecret),
+    Bearer(PimSecretKey),
     /// HTTP Basic credentials.
     Basic {
         /// The user name.
         username: String,
         /// The password.
-        password: PimSecret,
+        password: PimSecretKey,
     },
 }
 
@@ -159,10 +158,11 @@ pub struct JmapPimBackend {
 }
 
 impl JmapPimBackend {
-    /// The kept session, else one read: the secret resolved into the
-    /// header, then the session resource. A credential the server refuses
-    /// (HTTP 401) forgets the secret; a failed read closes its connection.
-    pub async fn session<V: NetIo + Yields<ProcessExec>>(
+    /// The kept session, else one read: the secret asked of the host into
+    /// the header, then the session resource. A credential the server
+    /// refuses (HTTP 401) is told to the host; a failed read closes its
+    /// connection.
+    pub async fn session<V: NetIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
     ) -> Result<&mut JmapClientState> {
@@ -175,7 +175,8 @@ impl JmapPimBackend {
         | JmapPimAuth::Basic {
             password: secret, ..
         }) = &self.config.auth;
-        let value = secret.get(io).await?;
+        let value = io.r#yield::<PimSecretGet, _, _>(*secret, |value| value);
+        let value = value.await?;
         let header = match &self.config.auth {
             JmapPimAuth::Header(_) => value,
             JmapPimAuth::Bearer(_) => format!("Bearer {}", value.expose_secret()).into(),
@@ -199,7 +200,7 @@ impl JmapPimBackend {
             }
             Err(err) => {
                 if let JmapClientError::SessionGet(JmapSessionGetError::HttpStatus(401)) = err {
-                    secret.forget();
+                    io.r#yield::<PimSecretForget, _, _>(*secret, |()| ()).await;
                 }
                 let _ = state.http.close(io).await;
                 Err(failed(err))
@@ -209,7 +210,7 @@ impl JmapPimBackend {
 
     /// Every mailbox (`Mailbox/get`), in the server's order, and each
     /// object that does not deserialize.
-    async fn mailboxes<V: NetIo + Yields<ProcessExec>>(
+    async fn mailboxes<V: NetIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
     ) -> Result<(Vec<JmapMailbox>, Vec<JmapUnparsed>)> {
@@ -221,7 +222,7 @@ impl JmapPimBackend {
     }
 
     /// Creates, updates and destroys mailboxes (`Mailbox/set`).
-    async fn mailbox_set<V: NetIo + Yields<ProcessExec>>(
+    async fn mailbox_set<V: NetIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
         args: JmapMailboxSetArgs,
@@ -235,7 +236,7 @@ impl JmapPimBackend {
     /// The id of the mailbox listed under the id `mailbox`, else the name,
     /// else the role; `mailbox-not-found` when none is, an error naming
     /// the ids when several carry the name or the role.
-    async fn resolve<V: NetIo + Yields<ProcessExec>>(
+    async fn resolve<V: NetIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
         mailbox: &str,
@@ -253,7 +254,7 @@ impl JmapPimBackend {
     /// mailboxes holding it, as an `Email/get` tells, JMAP ids naming
     /// emails account-wide; beside the error of each other id, unreadable
     /// when its object does not deserialize, else not found.
-    async fn held<V: NetIo + Yields<ProcessExec>>(
+    async fn held<V: NetIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
         mailbox: &str,
@@ -296,7 +297,7 @@ impl JmapPimBackend {
     /// Writes `args` (`Email/set`), the `errors` met before it first: how
     /// many emails it updated or destroyed, beside the error of each one it
     /// refused, a SetError coded by its type, `notFound` as not found.
-    async fn email_set<V: NetIo + Yields<ProcessExec>>(
+    async fn email_set<V: NetIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
         args: JmapEmailSetArgs,
@@ -324,7 +325,7 @@ impl JmapPimBackend {
 
     /// The kept session, refused under `unsupported` when it does not
     /// advertise the auto-reply (RFC 8621 section 8).
-    async fn vacation_session<V: NetIo + Yields<ProcessExec>>(
+    async fn vacation_session<V: NetIo + PimSecretIo>(
         &mut self,
         io: Io<V>,
     ) -> Result<&mut JmapClientState> {
@@ -342,7 +343,7 @@ impl JmapPimBackend {
 /// The emails a mailbox holds, by id, each with the mailboxes holding it.
 type Held = BTreeMap<String, BTreeMap<String, bool>>;
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMailboxList<V> for JmapPimBackend {
     /// The mailboxes, their counts kept with `counts`, JMAP answering them
     /// inline; an object that does not deserialize is an item error.
     async fn mailbox_list(&mut self, io: Io<V>, counts: bool) -> Result<PimMailboxes> {
@@ -360,7 +361,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMailboxCreate<V> for JmapPimBackend {
     /// Creates `name` at the top or under `parent`, resolved as listed. No
     /// two siblings share a name (RFC 8621 section 2), so a refusal while
     /// one holds `name` is `mailbox-duplicate`.
@@ -405,7 +406,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMailboxRename<V> for JmapPimBackend {
     /// Renames the mailbox, resolved as listed, its parent and id kept.
     async fn mailbox_rename(
         &mut self,
@@ -430,7 +431,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMailboxDelete<V> for JmapPimBackend {
     /// Destroys the mailbox, resolved as listed, with its messages
     /// (`onDestroyRemoveEmails`), one also elsewhere staying there (RFC
     /// 8621 section 2.5).
@@ -449,7 +450,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimEnvelopeList<V> for JmapPimBackend {
     /// An `Email/query` of the mailbox, resolved as listed, chained into
     /// its `Email/get`: the window of the page, the newest `sentAt` first,
     /// the total computed, a page following below it; an object that does
@@ -501,7 +502,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeList<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimEnvelopeSearch<V> for JmapPimBackend {
     /// The `Email/query` of [`PimEnvelopeList`] under the search's filter,
     /// in its order, the newest `sentAt` first without one, no total. JMAP
     /// dates read the `receivedAt`, the search's the `sentAt`: a date on
@@ -605,7 +606,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimEnvelopeSearch<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMessageGet<V> for JmapPimBackend {
     /// An `Email/get` of the email's blob, mailboxes and keywords, which
     /// the mailbox, by id else resolved as listed, must hold, JMAP ids
     /// naming emails account-wide; then its blob downloaded. With `seen`,
@@ -682,7 +683,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimSubmit<V> for JmapPimBackend {
     /// Refused when the session lacks the submission capability (RFC 8621
     /// section 7); else uploaded and sent by io-jmap's send under the
     /// identity, staged in the drafts mailbox and moved to the sent one,
@@ -745,7 +746,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMessageAdd<V> for JmapPimBackend {
     /// Uploads the message and imports it into the mailbox, resolved as
     /// listed, `flags` as its keywords; an email the server holds already
     /// (`alreadyExists`, RFC 8621 section 4.8) is filed there with them
@@ -803,7 +804,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimFlagWrite<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimFlagWrite<V> for JmapPimBackend {
     /// Writes `flags` as keywords on the emails of `ids` the mailbox,
     /// resolved as listed, holds, as an `Email/get` of their mailboxes
     /// tells, JMAP ids naming emails account-wide; then one `Email/set`.
@@ -843,7 +844,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimFlagWrite<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageCopy<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMessageCopy<V> for JmapPimBackend {
     /// Adds the mailbox `to` to the emails of `ids` the mailbox `from`
     /// holds, both resolved as listed, in one `Email/set`.
     async fn message_copy(
@@ -868,7 +869,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageCopy<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageMove<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMessageMove<V> for JmapPimBackend {
     /// Swaps the mailbox `from` for `to` on the emails of `ids` `from`
     /// holds, both resolved as listed, in one `Email/set`; a move onto
     /// `from` itself writes nothing, its removal winning over the addition.
@@ -896,7 +897,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageMove<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageTrash<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimMessageTrash<V> for JmapPimBackend {
     /// The mailbox carrying the `trash` role, refused when several do.
     async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
         let (listed, _) = self.mailboxes(io).await?;
@@ -943,7 +944,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageTrash<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimVacationGet<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimVacationGet<V> for JmapPimBackend {
     /// The auto-reply (`VacationResponse/get`), off with nothing set when
     /// the server holds none, its dates brought to UTC.
     async fn vacation_get(&mut self, io: Io<V>) -> Result<PimVacation> {
@@ -970,7 +971,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimVacationGet<V> for JmapPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimVacationSet<V> for JmapPimBackend {
+impl<V: NetIo + PimSecretIo> PimVacationSet<V> for JmapPimBackend {
     /// Updates what `patch` names (`VacationResponse/set`), then reads the
     /// auto-reply again.
     async fn vacation_set(&mut self, io: Io<V>, patch: PimVacationPatch) -> Result<PimVacation> {
@@ -1349,9 +1350,8 @@ mod tests {
             search::{PimSearchFilter, PimSearchText},
             vacation::PimVacationGet,
         },
-        secret::PimSecret,
+        secret::{PimSecretForget, PimSecretGet, PimSecretKey},
     };
-    use io_process::ProcessExec;
     use secrecy::SecretString;
     use serde_json::{Value, json};
     use url::Url;
@@ -1361,14 +1361,21 @@ mod tests {
     vocab! {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
-            Process(ProcessExec),
+            SecretGet(PimSecretGet),
+            SecretForget(PimSecretForget),
         }
     }
 
     const IO: Io<Hand> = Io::new();
 
+    /// The value of every secret asked, outside ASCII so that its encoding
+    /// shows.
+    const SECRET: &str = "pa\u{e9}ss";
+
     /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
-    /// each read the next of `reads`: its output and what it wrote.
+    /// each read the next of `reads`, each secret asked [`SECRET`]: its
+    /// output and what it wrote, with a line in angle brackets for each
+    /// secret request.
     fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -1399,7 +1406,16 @@ mod tests {
                 HandYield::Net(NetYield::Close(_)) => {
                     answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
                 }
-                _ => panic!("a kept session asks no other request"),
+                HandYield::SecretGet(PimSecretKey(key)) => {
+                    written.extend_from_slice(alloc::format!("<get {key}>\r\n").as_bytes());
+                    let secret = SecretString::from(SECRET);
+                    answer.reply(HandOutput::SecretGet(Ok(secret)));
+                }
+                HandYield::SecretForget(PimSecretKey(key)) => {
+                    written.extend_from_slice(alloc::format!("<forget {key}>\r\n").as_bytes());
+                    answer.reply(HandOutput::SecretForget(()));
+                }
+                _ => panic!("a binding asks no other request"),
             }
         };
 
@@ -1464,7 +1480,7 @@ mod tests {
         let config = JmapPimConfig {
             server: Url::parse("http://jmap.x/session").unwrap(),
             alpn: Vec::new(),
-            auth: JmapPimAuth::Bearer(PimSecret::Raw(SecretString::from("t"))),
+            auth: JmapPimAuth::Bearer(PimSecretKey(0)),
             identity_id: None,
             drafts_mailbox_id: None,
             sent_mailbox_id: None,
@@ -1542,7 +1558,7 @@ mod tests {
         backend.config.alpn = vec![String::from("h2")];
         backend.config.auth = JmapPimAuth::Basic {
             username: String::from("user"),
-            password: PimSecret::Raw(SecretString::from("pa\u{e9}ss")),
+            password: PimSecretKey(1),
         };
         let session = json!({
             "username": "user",
@@ -1564,6 +1580,24 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains(&header.to_ascii_lowercase())
         );
+        assert!(written.starts_with("<get 1>\r\n"));
+    }
+
+    /// A credential refused with HTTP 401 is told to the host, any other
+    /// failure keeps it.
+    #[test]
+    fn a_session_read_refused_with_401_tells_the_host_of_its_secret() {
+        let read = |status: &str| {
+            let mut backend = backend(&[]);
+            backend.session = None;
+            let (got, written) = hand(&[http(status, "")], backend.session(IO));
+            assert!(got.is_err());
+            assert!(written.starts_with("<get 0>\r\n"));
+            written.contains("<forget 0>\r\n")
+        };
+        assert!(read("401 Unauthorized"));
+        assert!(!read("403 Forbidden"));
+        assert!(!read("500 Internal Server Error"));
     }
 
     #[test]
