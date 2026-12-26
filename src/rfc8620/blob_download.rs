@@ -1,298 +1,225 @@
-//! JMAP blob download coroutine (RFC 8620 §6.2): GETs from the caller-resolved
-//! `download_url` and returns the response body bytes.
+//! # Blob download
 //!
-//! A 3xx response surfaces as [`JmapRedirectYield::WantsRedirect`]; the caller
-//! must open a new connection to the redirect target and build a fresh
-//! coroutine.
+//! JMAP blob download coroutine (RFC 8620 §6.2): [`jmap_blob_download`] GETs
+//! the caller-resolved download URL and returns the response body.
+//!
+//! A redirect asks io-http's [`HttpRedirectDecide`] through
+//! [`http_redirect_follow`], proposing to follow with the credential when it
+//! keeps the scheme, host and port, and to stop otherwise: a server may hand
+//! its blobs out from another host. A host delegating to io-http's layer
+//! gets that proposal, so a redirect to another origin fails with
+//! [`JmapBlobDownloadError::UnexpectedRedirect`]. A host answering the
+//! request itself decides, a cross-origin follow carrying the credential
+//! only on [`HttpRedirectDecision::FollowWithAuth`]. A redirect from https
+//! to another scheme is never followed, and the coroutine follows
+//! [`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`] redirects at most.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
-//! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState},
-//!     rfc8620::{blob_download::JmapBlobDownload, coroutine::JmapRedirectYield},
-//! };
+//! use io_jmap::client::{JmapClientState, JmapRun};
 //! use secrecy::SecretString;
 //! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let url: Url = "https://api.example.com/jmap/download/a1/b1/blob".parse().unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine = JmapBlobDownload::new(&auth, &url);
-//! let mut arg = None;
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! let download_url = app
+//!     .jmap_session_get(&mut state, &url)
+//!     .unwrap()
+//!     .resolve_download_url("a1", "b1", "message.eml", "message/rfc822")
+//!     .unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapRedirectYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapRedirectYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Yielded(JmapRedirectYield::WantsRedirect { .. }) => {
-//!             unimplemented!("open a new connection and start over");
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let data = app.jmap_blob_download(&mut state, &download_url).unwrap();
 //!
-//! println!("{} bytes", out.data.len());
+//! println!("downloaded {} bytes", data.len());
 //! ```
+
+use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc9110::{
-        request::HttpRequest,
-        send::{HTTP_DEFAULT_MAX_BODY_LEN, HttpSendOutput},
+    coroutine::{
+        HttpRedirectDecide, HttpRedirectDecision, HttpSend, HttpSendError, HttpSendParams,
+        http_redirect_follow, http_send,
     },
-    rfc9112::send::{Http11Send, Http11SendError},
+    rfc9110::{request::HttpRequest, send::HttpRedirect},
 };
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 use url::Url;
 
-use crate::{coroutine::*, rfc8620::coroutine::JmapRedirectYield};
+use io_http::rfc3986::redact::HttpUrlLog;
+
+/// How many redirects [`jmap_blob_download`] follows.
+pub const JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS: usize = 5;
 
 /// Failure causes during the JMAP blob-download flow.
-#[derive(Debug, Error)]
 pub enum JmapBlobDownloadError {
     /// The server answered with a non-2xx status.
-    #[error("JMAP blob-download failed: HTTP {0}")]
     HttpStatus(u16),
-    /// The inner HTTP/1.1 send coroutine failed.
-    #[error("JMAP blob-download failed: {0}")]
-    Send(#[from] Http11SendError),
+    /// The server redirected and the host decided to stop (by default on
+    /// another origin), the redirect left https, or it came past
+    /// [`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`]: this URL is the redirect not
+    /// followed.
+    UnexpectedRedirect(Url),
+    /// The HTTP exchange failed, or the blob exceeded its bound
+    /// (`BodyTooLarge`).
+    Send(HttpSendError),
 }
 
-/// Successful terminal output of [`JmapBlobDownload`].
-#[derive(Clone, Debug)]
-pub struct JmapBlobDownloadOutput {
-    /// The downloaded blob bytes.
-    pub data: Vec<u8>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
-}
-
-/// I/O-free coroutine downloading a blob from a JMAP server (RFC 8620 §6.2).
-pub struct JmapBlobDownload {
-    /// Maximum size in bytes of the downloaded blob, past which the
-    /// download fails with [`Http11SendError::BodyTooLarge`]. Defaults to
-    /// [`HTTP_DEFAULT_MAX_BODY_LEN`].
-    pub max_len: usize,
-    state: State,
-}
-
-impl JmapBlobDownload {
-    /// `download_url` is the fully resolved download URL (no template
-    /// placeholders).
-    pub fn new(http_auth: &SecretString, download_url: &Url) -> Self {
-        let http_request = HttpRequest::get(download_url.clone())
-            .header("Authorization", http_auth.expose_secret());
-
-        debug!("prepare blob download request");
-        trace!(
-            "download url: {}://{}{}",
-            download_url.scheme(),
-            download_url.host_str().unwrap_or_default(),
-            download_url.path(),
-        );
-
-        Self {
-            max_len: HTTP_DEFAULT_MAX_BODY_LEN,
-            state: State::Send(Http11Send::new(http_request)),
+impl fmt::Display for JmapBlobDownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => write!(f, "JMAP blob-download failed: HTTP {status}"),
+            Self::UnexpectedRedirect(url) => write!(
+                f,
+                "JMAP blob-download failed: unexpected redirect to {}",
+                HttpUrlLog(url.as_str())
+            ),
+            Self::Send(..) => f.write_str("JMAP blob-download failed"),
         }
     }
 }
 
-impl JmapCoroutine for JmapBlobDownload {
-    type Yield = JmapRedirectYield;
-    type Return = Result<JmapBlobDownloadOutput, JmapBlobDownloadError>;
+impl Error for JmapBlobDownloadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                send.max_body_len = self.max_len;
+impl From<HttpSendError> for JmapBlobDownloadError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
+}
 
-                match send.resume(arg) {
-                    HttpCoroutineState::Yielded(y) => JmapCoroutineState::Yielded(y.into()),
-                    HttpCoroutineState::Complete(Err(err)) => {
-                        JmapCoroutineState::Complete(Err(err.into()))
-                    }
-                    HttpCoroutineState::Complete(Ok(HttpSendOutput {
-                        response,
-                        keep_alive,
-                        ..
-                    })) => {
-                        if !response.status.is_success() {
-                            let err = JmapBlobDownloadError::HttpStatus(*response.status);
-                            return JmapCoroutineState::Complete(Err(err));
-                        }
+impl fmt::Debug for JmapBlobDownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpStatus(status) => f.debug_tuple("HttpStatus").field(status).finish(),
+            Self::UnexpectedRedirect(url) => f
+                .debug_tuple("UnexpectedRedirect")
+                .field(&HttpUrlLog(url.as_str()))
+                .finish(),
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+        }
+    }
+}
 
-                        JmapCoroutineState::Complete(Ok(JmapBlobDownloadOutput {
-                            data: response.body,
-                            keep_alive,
-                        }))
-                    }
+/// Downloads the blob at `download_url`, the fully resolved download URL
+/// (no template placeholders), failing once it exceeds `max_len` bytes
+/// ([`HTTP_DEFAULT_MAX_BODY_LEN`] for io-http's default).
+///
+/// `max_len` bounds every body read on the way, the redirects' included:
+/// each hop asks what the bodies before it left, so a chain of redirects
+/// reads `max_len` bytes at most, never one `max_len` per hop.
+///
+/// A redirect asks [`HttpRedirectDecide`], proposing
+/// [`HttpRedirectDecision::FollowWithAuth`] on the same origin and
+/// [`HttpRedirectDecision::Stop`] on another, and is followed as the host
+/// decides, [`JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS`] times at most. A redirect
+/// from https to another scheme fails without asking: the credential, or
+/// the blob, would go in clear.
+///
+/// [`HTTP_DEFAULT_MAX_BODY_LEN`]: io_http::rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN
+pub async fn jmap_blob_download<V>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    download_url: &Url,
+    max_len: usize,
+) -> Result<Vec<u8>, JmapBlobDownloadError>
+where
+    V: Yields<HttpSend> + Yields<HttpRedirectDecide>,
+{
+    let request =
+        HttpRequest::get(download_url.clone()).header("Authorization", http_auth.expose_secret());
+
+    let mut send = HttpSendParams {
+        max_body_len: max_len,
+        ..HttpSendParams::new(request)
+    };
+
+    let mut redirects = 0;
+
+    loop {
+        debug!("download blob");
+        trace!("download url: {}", HttpUrlLog(send.request.url.as_str()));
+
+        let response = http_send(io, send.clone()).await?;
+
+        if let Some(redirect) = HttpRedirect::from_response(&send.request.url, &response) {
+            let downgrade =
+                send.request.url.scheme() == "https" && redirect.url.scheme() != "https";
+
+            if redirects < JMAP_BLOB_DOWNLOAD_MAX_REDIRECTS && !downgrade {
+                let next = http_redirect_follow(io, &send, &response, jmap_blob_redirect).await;
+
+                if let Some(mut next) = next {
+                    redirects += 1;
+                    next.max_body_len = send.max_body_len.saturating_sub(response.body.len());
+                    send = next;
+                    continue;
                 }
             }
+
+            return Err(JmapBlobDownloadError::UnexpectedRedirect(redirect.url));
         }
+
+        if !response.status.is_success() {
+            return Err(JmapBlobDownloadError::HttpStatus(*response.status));
+        }
+
+        return Ok(response.body);
     }
 }
 
-enum State {
-    Send(Http11Send),
+/// What [`jmap_blob_download`] proposes for `redirect`: to follow with the
+/// credential on the same origin, to stop on another.
+fn jmap_blob_redirect(redirect: &HttpRedirect) -> HttpRedirectDecision {
+    if redirect.same_origin {
+        HttpRedirectDecision::FollowWithAuth
+    } else {
+        HttpRedirectDecision::Stop
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
+    use alloc::{format, string::ToString};
 
     use crate::rfc8620::blob_download::*;
 
-    fn make_auth() -> SecretString {
-        SecretString::from("Bearer test")
-    }
-
-    fn make_url() -> Url {
-        "https://api.example.com/jmap/download/a1/b1/blob"
-            .parse()
-            .unwrap()
-    }
-
-    fn build_http_reply(status: u16, body: &[u8]) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 {} OK\r\nContent-Length: {}\r\n\r\n",
-            status,
-            body.len()
-        );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body);
-        bytes
-    }
-
     #[test]
-    fn success_returns_ok() {
-        let mut cor = JmapBlobDownload::new(&make_auth(), &make_url());
+    fn redirect_error_keeps_no_userinfo_nor_query() {
+        let location = "https://alice:hunter2@cdn.example.com/blob?token=s3cr3t";
+        let err = JmapBlobDownloadError::UnexpectedRedirect(location.parse().unwrap());
+        let message = err.to_string();
 
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
 
-        let reply = build_http_reply(200, b"hello blob");
-        let out = expect_complete_ok(&mut cor, &reply);
-        assert_eq!(out.data, b"hello blob");
-    }
-
-    #[test]
-    fn http_error_returns_status() {
-        let mut cor = JmapBlobDownload::new(&make_auth(), &make_url());
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        let err = expect_complete_err(&mut cor, reply);
-        assert!(matches!(err, JmapBlobDownloadError::HttpStatus(404)));
-    }
-
-    #[test]
-    fn redirect_yields_redirect() {
-        let mut cor = JmapBlobDownload::new(&make_auth(), &make_url());
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = b"HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com/blob\r\nContent-Length: 0\r\n\r\n";
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsRedirect { url, .. }) => {
-                assert_eq!(url.host_str(), Some("cdn.example.com"));
-            }
-            state => panic!("expected WantsRedirect, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn empty_body_succeeds() {
-        let mut cor = JmapBlobDownload::new(&make_auth(), &make_url());
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = build_http_reply(200, b"");
-        let out = expect_complete_ok(&mut cor, &reply);
-        assert!(out.data.is_empty());
-    }
-
-    #[test]
-    fn blob_over_max_len_fails() {
-        let mut cor = JmapBlobDownload::new(&make_auth(), &make_url());
-        cor.max_len = 4;
-
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = build_http_reply(200, b"hello blob");
-        let err = expect_complete_err(&mut cor, &reply);
-        assert!(matches!(
-            err,
-            JmapBlobDownloadError::Send(Http11SendError::BodyTooLarge(4))
-        ));
-    }
-
-    #[test]
-    fn request_uses_get_method() {
-        let mut cor = JmapBlobDownload::new(&make_auth(), &make_url());
-        let bytes = expect_wants_write(&mut cor, None);
-        let req = core::str::from_utf8(&bytes).expect("utf8 request");
-        assert!(req.starts_with("GET "));
-    }
-
-    #[test]
-    fn request_host_keeps_the_port() {
-        let url = "https://api.example.com:8443/jmap/download/a1/b1/blob";
-        let mut cor = JmapBlobDownload::new(&make_auth(), &url.parse().unwrap());
-        let bytes = expect_wants_write(&mut cor, None);
-        let req = core::str::from_utf8(&bytes).unwrap().to_ascii_lowercase();
-        assert!(req.contains("\r\nhost: api.example.com:8443\r\n"), "{req}");
-    }
-
-    fn expect_wants_write(cor: &mut JmapBlobDownload, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut JmapBlobDownload) {
-        match cor.resume(None) {
-            JmapCoroutineState::Yielded(JmapRedirectYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut JmapBlobDownload, reply: &[u8]) -> JmapBlobDownloadOutput {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut JmapBlobDownload, reply: &[u8]) -> JmapBlobDownloadError {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
     }
 }

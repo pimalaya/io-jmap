@@ -1,9 +1,11 @@
-//! Exercise the JMAP PushSubscription lifecycle (RFC 8620 §7.2) via the
-//! std-blocking [`JmapClientStd`]: list, create, verify, destroy.
+//! # Push subscription example
 //!
-//! Requires one of the TLS feature flags (`rustls-ring`, `rustls-aws` or
-//! `native-tls`) so the client can open `https://` URLs end-to-end via
-//! [`pimalaya_stream`].
+//! Exercise the JMAP PushSubscription lifecycle (RFC 8620 §7.2) through
+//! the commands of `JmapRun`, on a catalogue over the net module of
+//! io-net-std: list, create, verify, destroy.
+//!
+//! The example takes its TLS provider from the dev-dependency on
+//! io-net-std (`rustls-ring`): an application picks its own there.
 //!
 //! # Usage
 //!
@@ -38,10 +40,11 @@
 //!   JMAP_URL=… JMAP_TOKEN=… cargo run --example push_subscription
 //! ```
 
-use std::env;
+use std::{env, sync::Arc};
 
+use io_free::app;
 use io_jmap::{
-    client::JmapClientStd,
+    client::{JmapClientState, JmapRun},
     rfc8620::push_subscription::{
         get::JmapPushSubscriptionGetOptions,
         set::{
@@ -49,8 +52,24 @@ use io_jmap::{
         },
     },
 };
+use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::Url;
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
 
 fn main() {
     env_logger::init();
@@ -62,8 +81,10 @@ fn main() {
 
     let http_auth = SecretString::from(env::var("JMAP_TOKEN").expect("JMAP_TOKEN env var"));
 
-    let mut client = JmapClientStd::connect(&url, http_auth, Default::default()).unwrap();
-    client.session_get(&url).unwrap();
+    let config = Config(Arc::new(NetView::default()));
+    let mut app = App::new(&config);
+    let mut state = JmapClientState::new(http_auth);
+    app.jmap_session_get(&mut state, &url).unwrap();
 
     if let Ok(push_url) = env::var("JMAP_PUSH_URL") {
         let device_client_id =
@@ -83,7 +104,7 @@ fn main() {
             },
         );
 
-        let out = client.push_subscription_set(args).unwrap();
+        let out = app.jmap_push_subscription_set(&mut state, args).unwrap();
 
         for sub in out.created.values() {
             println!("created subscription {}, awaiting verification", sub.id);
@@ -103,7 +124,7 @@ fn main() {
             },
         );
 
-        let out = client.push_subscription_set(args).unwrap();
+        let out = app.jmap_push_subscription_set(&mut state, args).unwrap();
 
         if out.updated.contains_key(&id) {
             println!("verified subscription {id}");
@@ -117,7 +138,7 @@ fn main() {
         let mut args = JmapPushSubscriptionSetArgs::default();
         args.destroy(&id);
 
-        let out = client.push_subscription_set(args).unwrap();
+        let out = app.jmap_push_subscription_set(&mut state, args).unwrap();
 
         for id in &out.destroyed {
             println!("destroyed subscription {id}");
@@ -127,8 +148,8 @@ fn main() {
         }
     }
 
-    let out = client
-        .push_subscription_get(JmapPushSubscriptionGetOptions::default())
+    let out = app
+        .jmap_push_subscription_get(&mut state, JmapPushSubscriptionGetOptions::default())
         .unwrap();
 
     println!("{} push subscription(s):", out.subscriptions.len());

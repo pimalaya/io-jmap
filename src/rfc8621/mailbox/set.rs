@@ -1,75 +1,58 @@
-//! JMAP `Mailbox/set` coroutine (RFC 8621 §2.6): wraps the generic [`JmapSet`]
-//! with [`JmapMailboxSetArgs`] (create/update/destroy) and decodes per-object
-//! [`JmapMailboxSetItemError`] payloads.
+//! # Mailbox/set
+//!
+//! JMAP `Mailbox/set` coroutine (RFC 8621 §2.6): [`jmap_mailbox_set`] sends
+//! [`JmapMailboxSetArgs`] (create/update/destroy) through the generic
+//! [`jmap_set_send`] and decodes per-object [`JmapMailboxSetItemError`]
+//! payloads.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::mailbox::set::{JmapMailboxSet, JmapMailboxSetArgs},
+//!     client::{JmapClientState, JmapRun},
+//!     rfc8621::mailbox::set::JmapMailboxSetArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapMailboxSet::new(&session, &auth, JmapMailboxSetArgs::default()).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let args = JmapMailboxSetArgs::default();
+//! let out = app.jmap_mailbox_set(&mut state, args).unwrap();
 //!
 //! println!("new state {}", out.new_state);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        error::{jmap_set_item_error, write_described, write_properties},
+        send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
     },
@@ -79,50 +62,47 @@ use crate::{
     },
 };
 
-/// Client-settable subset of [`JmapMailbox`] for `Mailbox/set` create requests
-/// (RFC 8621 §2.1). Server-assigned fields are excluded.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapMailboxCreate {
-    /// The user-visible mailbox name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The parent mailbox id; `None` for a top-level mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<String>,
-    /// The special-use role of the mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<JmapMailboxRole>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
+/// Failure causes during a JMAP `Mailbox/set` flow.
+#[derive(Debug)]
+pub enum JmapMailboxSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed.
+    Set(JmapSetError),
 }
 
-/// Patch object for `Mailbox/set` update requests (RFC 8620 §5.3).
-///
-/// A `None` field is left unchanged; on a nullable property `Some(None)`
-/// clears it (`null`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapMailboxUpdate {
-    /// The user-visible mailbox name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The parent mailbox id; `Some(None)` moves it to the top level.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<Option<String>>,
-    /// The special-use role of the mailbox; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<Option<JmapMailboxRole>>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the mailbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
+impl fmt::Display for JmapMailboxSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Mailbox/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Mailbox/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP Mailbox/set failed"),
+        }
+    }
+}
+
+impl Error for JmapMailboxSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapMailboxSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapMailboxSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
 }
 
 /// Per-object error returned in `Mailbox/set` responses (RFC 8621 §2.6).
@@ -204,6 +184,20 @@ pub enum JmapMailboxSetItemError {
     },
 }
 
+jmap_set_item_error!(JmapMailboxSetItemError {
+    MailboxHasChild => "mailboxHasChild",
+    MailboxHasEmail => "mailboxHasEmail",
+    NotFound => "notFound",
+    InvalidPatch => "invalidPatch",
+    WillDestroy => "willDestroy",
+    InvalidProperties => "invalidProperties",
+    Singleton => "singleton",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    TooLarge => "tooLarge",
+    RateLimit => "rateLimit",
+});
+
 impl fmt::Display for JmapMailboxSetItemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -233,21 +227,50 @@ impl fmt::Display for JmapMailboxSetItemError {
     }
 }
 
-/// Failure causes during a JMAP `Mailbox/set` flow.
-#[derive(Debug, Error)]
-pub enum JmapMailboxSetError {
-    /// The session names no account to address the call to.
-    #[error("JMAP Mailbox/set failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The inner send coroutine failed.
-    #[error("JMAP Mailbox/set failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP Mailbox/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The inner generic set coroutine failed.
-    #[error("JMAP Mailbox/set failed: {0}")]
-    Set(#[from] JmapSetError),
+/// Client-settable subset of [`JmapMailbox`] for `Mailbox/set` create requests
+/// (RFC 8621 §2.1). Server-assigned fields are excluded.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapMailboxCreate {
+    /// The user-visible mailbox name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The parent mailbox id; `None` for a top-level mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// The special-use role of the mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<JmapMailboxRole>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+}
+
+/// Patch object for `Mailbox/set` update requests (RFC 8620 §5.3).
+///
+/// A `None` field is left unchanged; on a nullable property `Some(None)`
+/// clears it (`null`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapMailboxUpdate {
+    /// The user-visible mailbox name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The parent mailbox id; `Some(None)` moves it to the top level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Option<String>>,
+    /// The special-use role of the mailbox; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<Option<JmapMailboxRole>>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the mailbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
 }
 
 /// Arguments for a `Mailbox/set` request.
@@ -268,7 +291,7 @@ pub struct JmapMailboxSetArgs {
     pub on_destroy_remove_emails: Option<bool>,
 }
 
-/// Successful terminal output of [`JmapMailboxSet`].
+/// Successful output of [`jmap_mailbox_set`].
 #[derive(Clone, Debug)]
 pub struct JmapMailboxSetOutput {
     /// The new server state after the call.
@@ -285,89 +308,52 @@ pub struct JmapMailboxSetOutput {
     pub not_updated: BTreeMap<String, JmapMailboxSetItemError>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, JmapMailboxSetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Mailbox/set` method.
-pub struct JmapMailboxSet {
-    state: State,
-}
+/// Creates, updates and destroys mailboxes (`Mailbox/set`).
+pub async fn jmap_mailbox_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: JmapMailboxSetArgs,
+) -> Result<JmapMailboxSetOutput, JmapMailboxSetError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    let args = MailboxSetRequest { account_id, args };
+    let request = jmap_request_one("Mailbox/set", using, &args)
+        .map_err(JmapMailboxSetError::SerializeArgs)?;
 
-impl JmapMailboxSet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: JmapMailboxSetArgs,
-    ) -> Result<Self, JmapMailboxSetError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let JmapSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created,
+        not_updated,
+        not_destroyed,
+    } = jmap_set_send(io, http_auth, &session.api_url, &request).await?;
 
-        let json_args = serde_json::to_value(MailboxSetRequest { account_id, args })
-            .map_err(JmapMailboxSetError::SerializeArgs)?;
+    let parse = |map: BTreeMap<String, serde_json::Value>| {
+        map.into_iter()
+            .map(|(k, v)| {
+                let e = serde_json::from_value(v).unwrap_or(JmapMailboxSetItemError::Other {
+                    type_name: String::new(),
+                    description: None,
+                });
+                (k, e)
+            })
+            .collect()
+    };
 
-        let mut batch = JmapBatch::new();
-        batch.add("Mailbox/set", json_args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
-
-        let send = JmapSend::new(http_auth, api_url, request)?;
-        Ok(Self {
-            state: State::Set(JmapSet::from_send(send)),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapMailboxSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapMailboxSetOutput, JmapMailboxSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Set(set) => {
-                let JmapSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created,
-                    not_updated,
-                    not_destroyed,
-                    keep_alive,
-                } = jmap_try!(set, arg);
-                let parse = |map: BTreeMap<String, serde_json::Value>| {
-                    map.into_iter()
-                        .map(|(k, v)| {
-                            let e = serde_json::from_value(v).unwrap_or(
-                                JmapMailboxSetItemError::Other {
-                                    type_name: String::new(),
-                                    description: None,
-                                },
-                            );
-                            (k, e)
-                        })
-                        .collect()
-                };
-                JmapCoroutineState::Complete(Ok(JmapMailboxSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created: parse(not_created),
-                    not_updated: parse(not_updated),
-                    not_destroyed: parse(not_destroyed),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Set(JmapSet<JmapMailbox>),
+    Ok(JmapMailboxSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created: parse(not_created),
+        not_updated: parse(not_updated),
+        not_destroyed: parse(not_destroyed),
+    })
 }
 
 #[derive(Serialize)]
@@ -376,4 +362,48 @@ struct MailboxSetRequest {
     account_id: String,
     #[serde(flatten)]
     args: JmapMailboxSetArgs,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString};
+
+    use serde_json::{from_value, json};
+
+    use crate::rfc8621::mailbox::set::*;
+
+    #[test]
+    fn the_standard_set_errors_are_typed() {
+        for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
+            let error = json!({"type": name, "description": "d"});
+            let refused: JmapMailboxSetItemError = from_value(error).unwrap();
+            assert!(
+                !matches!(refused, JmapMailboxSetItemError::Other { .. }),
+                "{name}"
+            );
+            assert_eq!(refused.to_string(), format!("JMAP {name}: d"));
+        }
+    }
+
+    #[test]
+    fn mailbox_update_clears_a_nullable_property() {
+        let patch = JmapMailboxUpdate {
+            parent_id: Some(None),
+            role: Some(None),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "parentId": null, "role": null })
+        );
+
+        let patch = JmapMailboxUpdate {
+            parent_id: Some(Some("m1".to_string())),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "parentId": "m1" })
+        );
+    }
 }

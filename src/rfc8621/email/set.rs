@@ -1,82 +1,236 @@
-//! JMAP `Email/set` coroutine (RFC 8621 §4.7): wraps the generic [`JmapSet`]
-//! with [`JmapEmailSetArgs`] (create/update/destroy) and decodes per-object
-//! [`JmapEmailSetItemError`] payloads.
+//! # Email/set
+//!
+//! JMAP `Email/set` coroutine (RFC 8621 §4.7): [`jmap_email_set`] sends
+//! [`JmapEmailSetArgs`] (create/update/destroy) through the generic
+//! [`jmap_set_send`] and decodes per-object [`JmapEmailSetItemError`]
+//! payloads.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email::set::{JmapEmailSet, JmapEmailSetArgs},
+//!     client::{JmapClientState, JmapRun},
+//!     rfc8621::email::set::JmapEmailSetArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //! let mut args = JmapEmailSetArgs::default();
 //! args.destroy("e1");
-//! let mut coroutine = JmapEmailSet::new(&session, &auth, args).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let out = app.jmap_email_set(&mut state, args).unwrap();
 //!
 //! println!("new state {}", out.new_state);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize, Serializer, ser::Error as _};
 use serde_json::Value;
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        error::{jmap_set_item_error, write_described, write_properties},
+        send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
     },
     rfc8621::{JMAP_MAIL_CAPABILITY, email::JmapEmail},
 };
+
+/// Failure causes during a JMAP `Email/set` flow.
+#[derive(Debug)]
+pub enum JmapEmailSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed.
+    Set(JmapSetError),
+}
+
+impl fmt::Display for JmapEmailSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Email/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP Email/set failed"),
+        }
+    }
+}
+
+impl Error for JmapEmailSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapEmailSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
+}
+
+/// Per-object error returned in `Email/set` responses (RFC 8621 §4.7).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum JmapEmailSetItemError {
+    /// The email would exceed the server's keyword limit (RFC 8621 §4.7).
+    TooManyKeywords {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// The email would be in too many mailboxes (RFC 8621 §4.7).
+    TooManyMailboxes {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// One or more blob IDs in the email were not found (RFC 8621 §4.7).
+    BlobNotFound {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): target id not found.
+    NotFound {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): patch could not be applied.
+    InvalidPatch {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): would destroy an object already
+    /// queued for destruction in the same request.
+    WillDestroy {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): one or more properties were invalid.
+    InvalidProperties {
+        /// Optional human-readable detail.
+        description: Option<String>,
+        /// The invalid property names.
+        #[serde(default)]
+        properties: Vec<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): tried to create/destroy a
+    /// server-managed singleton.
+    Singleton {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): the action is not permitted.
+    Forbidden {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): the action would exceed a quota.
+    OverQuota {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): the object would exceed a size
+    /// limit.
+    TooLarge {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): too many objects of this type
+    /// were created lately.
+    RateLimit {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// A set error type this library does not model, kept as the server
+    /// named it.
+    #[serde(untagged)]
+    Other {
+        /// The error type, empty when the server named none.
+        #[serde(rename = "type")]
+        type_name: String,
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+}
+
+jmap_set_item_error!(JmapEmailSetItemError {
+    TooManyKeywords => "tooManyKeywords",
+    TooManyMailboxes => "tooManyMailboxes",
+    BlobNotFound => "blobNotFound",
+    NotFound => "notFound",
+    InvalidPatch => "invalidPatch",
+    WillDestroy => "willDestroy",
+    InvalidProperties => "invalidProperties",
+    Singleton => "singleton",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    TooLarge => "tooLarge",
+    RateLimit => "rateLimit",
+});
+
+impl fmt::Display for JmapEmailSetItemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyKeywords { description } => {
+                write_described(f, "tooManyKeywords", description)
+            }
+            Self::TooManyMailboxes { description } => {
+                write_described(f, "tooManyMailboxes", description)
+            }
+            Self::BlobNotFound { description } => write_described(f, "blobNotFound", description),
+            Self::NotFound { description } => write_described(f, "notFound", description),
+            Self::InvalidPatch { description } => write_described(f, "invalidPatch", description),
+            Self::WillDestroy { description } => write_described(f, "willDestroy", description),
+            Self::InvalidProperties {
+                description,
+                properties,
+            } => write_properties(f, description, properties),
+            Self::Singleton { description } => write_described(f, "singleton", description),
+            Self::Forbidden { description } => write_described(f, "forbidden", description),
+            Self::OverQuota { description } => write_described(f, "overQuota", description),
+            Self::TooLarge { description } => write_described(f, "tooLarge", description),
+            Self::RateLimit { description } => write_described(f, "rateLimit", description),
+            Self::Other {
+                type_name,
+                description,
+            } => write_described(f, type_name, description),
+        }
+    }
+}
 
 /// A single operation in an `Email/set` update patch (RFC 8621 §4.7). Each
 /// variant serialises as a JSON Pointer entry in a flat patch object.
@@ -168,136 +322,6 @@ impl Serialize for JmapEmailPatch {
         }
         map.end()
     }
-}
-
-/// Per-object error returned in `Email/set` responses (RFC 8621 §4.7).
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum JmapEmailSetItemError {
-    /// The email would exceed the server's keyword limit (RFC 8621 §4.7).
-    TooManyKeywords {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// The email would be in too many mailboxes (RFC 8621 §4.7).
-    TooManyMailboxes {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// One or more blob IDs in the email were not found (RFC 8621 §4.7).
-    BlobNotFound {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): target id not found.
-    NotFound {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): patch could not be applied.
-    InvalidPatch {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): would destroy an object already
-    /// queued for destruction in the same request.
-    WillDestroy {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): one or more properties were invalid.
-    InvalidProperties {
-        /// Optional human-readable detail.
-        description: Option<String>,
-        /// The invalid property names.
-        #[serde(default)]
-        properties: Vec<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): tried to create/destroy a
-    /// server-managed singleton.
-    Singleton {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): the action is not permitted.
-    Forbidden {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): the action would exceed a quota.
-    OverQuota {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): the object would exceed a size
-    /// limit.
-    TooLarge {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): too many objects of this type
-    /// were created lately.
-    RateLimit {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// A set error type this library does not model, kept as the server
-    /// named it.
-    #[serde(untagged)]
-    Other {
-        /// The error type, empty when the server named none.
-        #[serde(rename = "type")]
-        type_name: String,
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-}
-
-impl fmt::Display for JmapEmailSetItemError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyKeywords { description } => {
-                write_described(f, "tooManyKeywords", description)
-            }
-            Self::TooManyMailboxes { description } => {
-                write_described(f, "tooManyMailboxes", description)
-            }
-            Self::BlobNotFound { description } => write_described(f, "blobNotFound", description),
-            Self::NotFound { description } => write_described(f, "notFound", description),
-            Self::InvalidPatch { description } => write_described(f, "invalidPatch", description),
-            Self::WillDestroy { description } => write_described(f, "willDestroy", description),
-            Self::InvalidProperties {
-                description,
-                properties,
-            } => write_properties(f, description, properties),
-            Self::Singleton { description } => write_described(f, "singleton", description),
-            Self::Forbidden { description } => write_described(f, "forbidden", description),
-            Self::OverQuota { description } => write_described(f, "overQuota", description),
-            Self::TooLarge { description } => write_described(f, "tooLarge", description),
-            Self::RateLimit { description } => write_described(f, "rateLimit", description),
-            Self::Other {
-                type_name,
-                description,
-            } => write_described(f, type_name, description),
-        }
-    }
-}
-
-/// Failure causes during a JMAP `Email/set` flow.
-#[derive(Debug, Error)]
-pub enum JmapEmailSetError {
-    /// The session names no account to address the call to.
-    #[error("JMAP Email/set failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The inner send coroutine failed.
-    #[error("JMAP Email/set failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP Email/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The inner generic set coroutine failed.
-    #[error("JMAP Email/set failed: {0}")]
-    Set(#[from] JmapSetError),
 }
 
 /// Arguments for an `Email/set` request.
@@ -413,7 +437,7 @@ impl JmapEmailSetArgs {
     }
 }
 
-/// Successful terminal output of [`JmapEmailSet`].
+/// Successful output of [`jmap_email_set`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailSetOutput {
     /// The new server state after the call.
@@ -430,88 +454,52 @@ pub struct JmapEmailSetOutput {
     pub not_updated: BTreeMap<String, JmapEmailSetItemError>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, JmapEmailSetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Email/set` method.
-pub struct JmapEmailSet {
-    state: State,
-}
+/// Creates, updates and destroys emails (`Email/set`).
+pub async fn jmap_email_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: JmapEmailSetArgs,
+) -> Result<JmapEmailSetOutput, JmapEmailSetError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    let args = EmailSetRequest { account_id, args };
+    let request =
+        jmap_request_one("Email/set", using, &args).map_err(JmapEmailSetError::SerializeArgs)?;
 
-impl JmapEmailSet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: JmapEmailSetArgs,
-    ) -> Result<Self, JmapEmailSetError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let JmapSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created,
+        not_updated,
+        not_destroyed,
+    } = jmap_set_send(io, http_auth, &session.api_url, &request).await?;
 
-        let json_args = serde_json::to_value(EmailSetRequest { account_id, args })
-            .map_err(JmapEmailSetError::SerializeArgs)?;
+    let parse = |map: BTreeMap<String, serde_json::Value>| {
+        map.into_iter()
+            .map(|(k, v)| {
+                let e = serde_json::from_value(v).unwrap_or(JmapEmailSetItemError::Other {
+                    type_name: String::new(),
+                    description: None,
+                });
+                (k, e)
+            })
+            .collect()
+    };
 
-        let mut batch = JmapBatch::new();
-        batch.add("Email/set", json_args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
-
-        let send = JmapSend::new(http_auth, api_url, request)?;
-        Ok(Self {
-            state: State::Set(JmapSet::from_send(send)),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapEmailSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailSetOutput, JmapEmailSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Set(set) => {
-                let JmapSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created,
-                    not_updated,
-                    not_destroyed,
-                    keep_alive,
-                } = jmap_try!(set, arg);
-                let parse = |map: BTreeMap<String, serde_json::Value>| {
-                    map.into_iter()
-                        .map(|(k, v)| {
-                            let e =
-                                serde_json::from_value(v).unwrap_or(JmapEmailSetItemError::Other {
-                                    type_name: String::new(),
-                                    description: None,
-                                });
-                            (k, e)
-                        })
-                        .collect()
-                };
-                JmapCoroutineState::Complete(Ok(JmapEmailSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created: parse(not_created),
-                    not_updated: parse(not_updated),
-                    not_destroyed: parse(not_destroyed),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Set(JmapSet<JmapEmail>),
+    Ok(JmapEmailSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created: parse(not_created),
+        not_updated: parse(not_updated),
+        not_destroyed: parse(not_destroyed),
+    })
 }
 
 #[derive(Serialize)]
@@ -547,14 +535,27 @@ fn strip_nulls(value: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, string::ToString, vec};
+    use alloc::{collections::BTreeMap, format, string::ToString, vec};
 
-    use serde_json::json;
+    use serde_json::{from_value, json};
 
     use crate::rfc8621::email::{
         JmapEmail, JmapEmailAddress, JmapEmailBodyPart,
-        set::{JmapEmailPatch, JmapEmailSetArgs},
+        set::{JmapEmailPatch, JmapEmailSetArgs, JmapEmailSetItemError},
     };
+
+    #[test]
+    fn the_standard_set_errors_are_typed() {
+        for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
+            let error = json!({"type": name, "description": "d"});
+            let refused: JmapEmailSetItemError = from_value(error).unwrap();
+            assert!(
+                !matches!(refused, JmapEmailSetItemError::Other { .. }),
+                "{name}"
+            );
+            assert_eq!(refused.to_string(), format!("JMAP {name}: d"));
+        }
+    }
 
     #[test]
     fn create_omits_unset_properties() {

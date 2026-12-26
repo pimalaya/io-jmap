@@ -1,3 +1,5 @@
+//! # CalendarEvent/query
+//!
 //! Batched JMAP `CalendarEvent/query` + `CalendarEvent/get` coroutine
 //! (draft-ietf-jmap-calendars-27): single HTTP request, server-side
 //! `#ids` back-reference resolves the get against the query results.
@@ -9,36 +11,33 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
 //!     calendars::calendar_event::query::{
-//!         JmapCalendarEventFilter, JmapCalendarEventQuery, JmapCalendarEventQueryOptions,
+//!         JmapCalendarEventFilter, JmapCalendarEventQueryOptions,
 //!     },
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
+//!     client::{JmapClientState, JmapRun},
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:calendars": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //! let opts = JmapCalendarEventQueryOptions {
 //!     filter: Some(JmapCalendarEventFilter {
 //!         after: Some("2026-08-01T00:00:00".into()),
@@ -48,38 +47,22 @@
 //!     expand_recurrences: true,
 //!     ..Default::default()
 //! };
-//! let mut coroutine = JmapCalendarEventQuery::new(&session, &auth, opts).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let out = app.jmap_calendar_event_query(&mut state, opts).unwrap();
 //!
 //! println!("{} events", out.events.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize, Serializer};
-use thiserror::Error;
 
 use crate::{
     calendars::{JMAP_CALENDARS_CAPABILITY, calendar_event::JmapCalendarEvent},
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::JmapMethodError,
@@ -89,6 +72,73 @@ use crate::{
         session::{JmapSession, JmapSessionAccountError},
     },
 };
+
+/// Failure causes during a batched JMAP `CalendarEvent/query` +
+/// `CalendarEvent/get` flow.
+#[derive(Debug)]
+pub enum JmapCalendarEventQueryError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The response carried no query response.
+    MissingQueryResponse,
+    /// The response carried no get response.
+    MissingGetResponse,
+    /// The inner send coroutine failed.
+    Send(JmapSendError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The query response could not be parsed.
+    ParseQueryResponse(serde_json::Error),
+    /// The get response could not be parsed.
+    ParseGetResponse(serde_json::Error),
+    /// The server returned a method-level error for the query call.
+    QueryMethod(JmapMethodError),
+    /// The server returned a method-level error for the get call.
+    GetMethod(JmapMethodError),
+}
+
+impl fmt::Display for JmapCalendarEventQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP CalendarEvent/query failed"),
+            Self::MissingQueryResponse => f.write_str("JMAP CalendarEvent/query failed: missing CalendarEvent/query response in method_responses"),
+            Self::MissingGetResponse => f.write_str("JMAP CalendarEvent/query failed: missing CalendarEvent/get response in method_responses"),
+            Self::Send(..) => f.write_str("JMAP CalendarEvent/query failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP CalendarEvent/query failed: serialize args"),
+            Self::ParseQueryResponse(..) => f.write_str("JMAP CalendarEvent/query failed: parse CalendarEvent/query response"),
+            Self::ParseGetResponse(..) => f.write_str("JMAP CalendarEvent/query failed: parse CalendarEvent/get response"),
+            Self::QueryMethod(..) => f.write_str("JMAP CalendarEvent/query failed: CalendarEvent/query"),
+            Self::GetMethod(..) => f.write_str("JMAP CalendarEvent/query failed: CalendarEvent/get"),
+        }
+    }
+}
+
+impl Error for JmapCalendarEventQueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseQueryResponse(err) => Some(err),
+            Self::ParseGetResponse(err) => Some(err),
+            Self::QueryMethod(err) => Some(err),
+            Self::GetMethod(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarEventQueryError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapCalendarEventQueryError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
 
 /// Filter for `CalendarEvent/query` (draft-ietf-jmap-calendars); all
 /// specified conditions must apply.
@@ -174,44 +224,7 @@ pub struct JmapCalendarEventSortComparator {
     pub is_ascending: Option<bool>,
 }
 
-/// Failure causes during a batched JMAP `CalendarEvent/query` +
-/// `CalendarEvent/get` flow.
-#[derive(Debug, Error)]
-pub enum JmapCalendarEventQueryError {
-    /// The session names no account to address the call to.
-    #[error("JMAP CalendarEvent/query failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The response carried no query response.
-    #[error(
-        "JMAP CalendarEvent/query failed: missing CalendarEvent/query response in method_responses"
-    )]
-    MissingQueryResponse,
-    /// The response carried no get response.
-    #[error(
-        "JMAP CalendarEvent/query failed: missing CalendarEvent/get response in method_responses"
-    )]
-    MissingGetResponse,
-    /// The inner send coroutine failed.
-    #[error("JMAP CalendarEvent/query failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP CalendarEvent/query failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The query response could not be parsed.
-    #[error("JMAP CalendarEvent/query failed: parse CalendarEvent/query response: {0}")]
-    ParseQueryResponse(#[source] serde_json::Error),
-    /// The get response could not be parsed.
-    #[error("JMAP CalendarEvent/query failed: parse CalendarEvent/get response: {0}")]
-    ParseGetResponse(#[source] serde_json::Error),
-    /// The server returned a method-level error for the query call.
-    #[error("JMAP CalendarEvent/query failed: CalendarEvent/query: {0}")]
-    QueryMethod(JmapMethodError),
-    /// The server returned a method-level error for the get call.
-    #[error("JMAP CalendarEvent/query failed: CalendarEvent/get: {0}")]
-    GetMethod(JmapMethodError),
-}
-
-/// Options for [`JmapCalendarEventQuery::new`].
+/// Options for [`jmap_calendar_event_query`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapCalendarEventQueryOptions {
     /// Filter criteria; `None` matches all events.
@@ -238,7 +251,7 @@ pub struct JmapCalendarEventQueryOptions {
     pub reduce_participants: bool,
 }
 
-/// Successful terminal output of [`JmapCalendarEventQuery`].
+/// Successful output of [`jmap_calendar_event_query`].
 #[derive(Clone, Debug)]
 pub struct JmapCalendarEventQueryOutput {
     /// The fetched calendar events.
@@ -252,146 +265,83 @@ pub struct JmapCalendarEventQueryOutput {
     pub position: u64,
     /// The state the query results were computed at.
     pub query_state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the combined `CalendarEvent/query` +
-/// `CalendarEvent/get` operation.
-pub struct JmapCalendarEventQuery {
-    state: State,
-}
+/// Queries calendar events and fetches the ones found in the same request
+/// (`CalendarEvent/query` then `CalendarEvent/get` on its `#ids`).
+pub async fn jmap_calendar_event_query<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    opts: JmapCalendarEventQueryOptions,
+) -> Result<JmapCalendarEventQueryOutput, JmapCalendarEventQueryError> {
+    let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
 
-impl JmapCalendarEventQuery {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        opts: JmapCalendarEventQueryOptions,
-    ) -> Result<Self, JmapCalendarEventQueryError> {
-        let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let query_args = CalendarEventQueryArgs {
+        account_id: &account_id,
+        filter: opts.filter.as_ref(),
+        sort: opts.sort.as_deref(),
+        position: opts.position,
+        limit: opts.limit,
+        calculate_total: true,
+        expand_recurrences: opts.expand_recurrences,
+        time_zone: opts.time_zone.as_deref(),
+    };
 
-        let query_args = CalendarEventQueryArgs {
-            account_id: &account_id,
-            filter: opts.filter.as_ref(),
-            sort: opts.sort.as_deref(),
-            position: opts.position,
-            limit: opts.limit,
-            calculate_total: true,
-            expand_recurrences: opts.expand_recurrences,
-            time_zone: opts.time_zone.as_deref(),
-        };
+    let mut batch = JmapBatch::new();
+    let query_id = batch.add(
+        "CalendarEvent/query",
+        serde_json::to_value(&query_args).map_err(JmapCalendarEventQueryError::SerializeArgs)?,
+    );
 
-        let mut batch = JmapBatch::new();
-        let query_id = batch.add(
-            "CalendarEvent/query",
-            serde_json::to_value(&query_args)
-                .map_err(JmapCalendarEventQueryError::SerializeArgs)?,
-        );
+    let get_args = CalendarEventGetByRefArgs {
+        account_id: &account_id,
+        ids_ref: JmapResultReference {
+            result_of: &query_id,
+            name: "CalendarEvent/query",
+            path: "/ids",
+        },
+        properties: opts.properties.as_deref(),
+        reduce_participants: opts.reduce_participants,
+        time_zone: opts.time_zone.as_deref(),
+    };
 
-        let get_args = CalendarEventGetByRefArgs {
-            account_id: &account_id,
-            ids_ref: JmapResultReference {
-                result_of: &query_id,
-                name: "CalendarEvent/query",
-                path: "/ids",
-            },
-            properties: opts.properties.as_deref(),
-            reduce_participants: opts.reduce_participants,
-            time_zone: opts.time_zone.as_deref(),
-        };
+    batch.add(
+        "CalendarEvent/get",
+        serde_json::to_value(&get_args).map_err(JmapCalendarEventQueryError::SerializeArgs)?,
+    );
 
-        batch.add(
-            "CalendarEvent/get",
-            serde_json::to_value(&get_args).map_err(JmapCalendarEventQueryError::SerializeArgs)?,
-        );
+    let request = batch.into_request(vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_CALENDARS_CAPABILITY.into(),
+    ]);
 
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_CALENDARS_CAPABILITY.into(),
-        ]);
+    let response = jmap_send(io, http_auth, &session.api_url, &request).await?;
+    let mut responses = response.method_responses.into_iter();
 
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
+    let query = responses
+        .next()
+        .ok_or(JmapCalendarEventQueryError::MissingQueryResponse)?;
+    let query_args = jmap_method_args(query).map_err(JmapCalendarEventQueryError::QueryMethod)?;
+    let query_response: CalendarEventQueryResponse = serde_json::from_str(query_args.get())
+        .map_err(JmapCalendarEventQueryError::ParseQueryResponse)?;
 
-impl JmapCoroutine for JmapCalendarEventQuery {
-    type Yield = JmapYield;
-    type Return = Result<JmapCalendarEventQueryOutput, JmapCalendarEventQueryError>;
+    let get = responses
+        .next()
+        .ok_or(JmapCalendarEventQueryError::MissingGetResponse)?;
+    let get_args = jmap_method_args(get).map_err(JmapCalendarEventQueryError::GetMethod)?;
+    let get_response: CalendarEventGetResponse = serde_json::from_str(get_args.get())
+        .map_err(JmapCalendarEventQueryError::ParseGetResponse)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let mut responses = response.method_responses.into_iter();
-
-                let Some((query_name, query_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapCalendarEventQueryError::MissingQueryResponse,
-                    ));
-                };
-
-                if query_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(query_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(
-                        JmapCalendarEventQueryError::QueryMethod(err),
-                    ));
-                }
-
-                let query_response =
-                    match serde_json::from_str::<CalendarEventQueryResponse>(query_args.get()) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return JmapCoroutineState::Complete(Err(
-                                JmapCalendarEventQueryError::ParseQueryResponse(err),
-                            ));
-                        }
-                    };
-
-                let Some((get_name, get_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapCalendarEventQueryError::MissingGetResponse,
-                    ));
-                };
-
-                if get_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(get_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(
-                        JmapCalendarEventQueryError::GetMethod(err),
-                    ));
-                }
-
-                match serde_json::from_str::<CalendarEventGetResponse>(get_args.get()) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapCalendarEventQueryOutput {
-                        events: order_by_ids(r.list, &query_response.ids, |item| {
-                            item.id.as_deref()
-                        }),
-                        total: query_response.total,
-                        position: query_response.position,
-                        query_state: query_response.query_state,
-                        not_found: r.not_found,
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapCalendarEventQueryError::ParseGetResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapCalendarEventQueryOutput {
+        events: order_by_ids(get_response.list, &query_response.ids, |item| {
+            item.id.as_deref()
+        }),
+        total: query_response.total,
+        position: query_response.position,
+        query_state: query_response.query_state,
+        not_found: get_response.not_found,
+    })
 }
 
 #[derive(Serialize)]

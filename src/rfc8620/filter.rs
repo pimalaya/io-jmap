@@ -1,3 +1,5 @@
+//! # Filters
+//!
 //! JMAP filter combinator (RFC 8620 §5.5): a protocol-specific condition or
 //! a logical AND / OR / NOT over sub-filters.
 
@@ -17,12 +19,6 @@ pub enum JmapFilter<C> {
     Operator(JmapFilterOperator<C>),
     /// A protocol-specific filter condition.
     Condition(C),
-}
-
-impl<C> From<C> for JmapFilter<C> {
-    fn from(condition: C) -> Self {
-        JmapFilter::Condition(condition)
-    }
 }
 
 impl<C> JmapFilter<C> {
@@ -52,6 +48,12 @@ impl<C> JmapFilter<C> {
     }
 }
 
+impl<C> From<C> for JmapFilter<C> {
+    fn from(condition: C) -> Self {
+        JmapFilter::Condition(condition)
+    }
+}
+
 /// Logical combinator over a list of sub-filters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,10 +80,9 @@ pub enum JmapFilterOperatorKind {
 mod tests {
     use alloc::{string::String, vec};
 
+    use crate::rfc8620::filter::*;
     use serde::{Deserialize, Serialize};
     use serde_json::json;
-
-    use crate::rfc8620::filter::*;
 
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct Cond {

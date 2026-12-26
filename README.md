@@ -2,11 +2,10 @@
 
 JMAP client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole JMAP logic, usable anywhere
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole JMAP logic, asking [io-http](https://github.com/pimalaya/io-http)'s HTTP requests of their host, usable anywhere
+- High-level **commands**: `JmapRun` and `JmapRunAsync`, io-free's runners extended with the JMAP methods, called on the application's `app!` catalogue through io-http's layer, one connection per origin; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one)
 
 ## Table of contents
 
@@ -22,20 +21,17 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std state machines, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: capabilities, session, request and error objects, data types.
-- **Session discovery**: resolves the JMAP session from a base URL or the well-known endpoint. The coroutine surfaces redirects to the caller; the blocking client follows the ones staying on the same origin and connection, and returns any other.
+- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn`s asking io-http's `HttpSend` and streaming requests, usable from any blocking or async runtime. Without it, only the vocabulary is compiled: capabilities, session, request and error objects, data types.
+- **Session discovery**: resolves the JMAP session from a base URL or the well-known endpoint, following a redirect that stays on its origin (five at most), any other as the application decides.
 - **Core protocol**: batched method calls, generic get, set, query and changes flows, blob upload and download.
-- **Push notifications**: push subscription management and the streaming Event Source channel, yielding one state change per push frame with its event id, resumable through `Last-Event-ID`, with cooperative shutdown.
+- **Push notifications**: push subscription management and the streaming Event Source channel, read one state change at a time with its event id, resumable through `Last-Event-ID`.
 - **Mail**: mailboxes, emails, threads, identities, email submissions and vacation responses.
 - **Contacts**: address books and contact cards, the JSContact payload kept as raw JSON.
-- **Calendars**: calendars read, calendar events read and written, the JSCalendar payload kept as raw JSON and recurrence expanded by the server.
+- **Calendars**: calendars and calendar events read and written, the JSCalendar payload kept as raw JSON and recurrence expanded by the server.
 - **vCard conversion** of contact cards, both ways (requires `vcard` feature)
 - **iCalendar conversion** of calendar objects into calendar events (requires `ical` feature)
-- **Blocking client** wrapping any stream you opened yourself (requires `std` feature)
-- **Full client** with **TLS** support:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (requires `rustls-ring` feature, enabled by default)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (requires `rustls-aws` feature)
-  - [Native TLS](https://crates.io/crates/native-tls) (requires `native-tls` feature)
+- **[io-pim](https://github.com/pimalaya/io-pim) backend** for the mail, for the contacts with the `vcard` feature and for the calendars with the `ical` one (requires `pim` feature)
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, keeping one connection per origin, a blob URL on another host included, whatever its net module.
 
 > [!TIP]
 > I/O JMAP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-jmap/latest/features).
@@ -55,6 +51,27 @@ This library is composed of 3 feature-gated layers:
 [draft]: https://datatracker.ietf.org/doc/html/draft-ietf-jmap-calendars
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `JmapRun` on it, lending each a `JmapClientState` that keeps the connections, the credential and the session from command to command:
+
+```rust,ignore
+use io_free::app;
+use io_jmap::client::{JmapClientState, JmapRun};
+use secrecy::SecretString;
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+}
+
+let mut app = App::new(&config);
+let mut state = JmapClientState::new(SecretString::from("Bearer xyz"));
+
+let session = app.jmap_session_get(&mut state, &url)?;
+let mailboxes = app.jmap_mailbox_query(&mut state, Default::default())?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `JmapRunAsync`, each a `Send` future.
 
 See documentation at [docs.rs](https://docs.rs/io-jmap/latest/io_jmap).
 

@@ -1,3 +1,5 @@
+//! # RFC 8621
+//!
 //! RFC 8621: JMAP for Mail.
 
 use alloc::{string::String, vec::Vec};
@@ -61,9 +63,8 @@ impl JmapSession {
 
 #[cfg(test)]
 mod tests {
+    use crate::rfc8620::session::JmapSession;
     use serde_json::{Value, json};
-
-    use crate::rfc8621::*;
 
     fn session(account_capabilities: Value) -> JmapSession {
         serde_json::from_value(json!({

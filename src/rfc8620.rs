@@ -1,3 +1,5 @@
+//! # RFC 8620
+//!
 //! RFC 8620: The JSON Meta Application Protocol (JMAP).
 
 use alloc::{string::String, vec::Vec};
@@ -10,8 +12,6 @@ pub mod blob_download;
 pub mod blob_upload;
 #[cfg(feature = "client")]
 pub mod changes;
-#[cfg(feature = "client")]
-pub mod coroutine;
 pub mod error;
 pub mod event_source;
 pub mod filter;

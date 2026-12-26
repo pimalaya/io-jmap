@@ -1,90 +1,131 @@
+//! # ContactCard/copy
+//!
 //! JMAP `ContactCard/copy` coroutine (RFC 9610 §3.6): copies cards between
 //! accounts per the standard `/copy` method (RFC 8620 §5.4).
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     collections::BTreeMap,
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc9610::contact_card::copy::JmapContactCardCopy,
+//!     client::{JmapClientState, JmapRun},
+//!     rfc9610::contact_card::copy::JmapContactCardCopyArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapContactCardCopy::new(&session, &auth, "a2", BTreeMap::new()).unwrap();
-//! let mut arg = None;
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
+//! let copy = JmapContactCardCopyArgs {
+//!     id: "k1".into(),
+//!     address_book_ids: BTreeMap::from([("b1".into(), true)]),
 //! };
+//! let cards = BTreeMap::from([("c1".into(), copy)]);
+//! let out = app.jmap_contact_card_copy(&mut state, "a0", cards).unwrap();
 //!
-//! println!("{} created", out.created.len());
+//! println!("{} cards copied", out.created.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use serde_json::value::RawValue;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{JmapMethodError, write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        error::{JmapMethodError, jmap_set_item_error, write_described, write_properties},
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
     },
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::JmapContactCard},
 };
 
-/// Arguments for copying a single card between accounts via
-/// `ContactCard/copy` (RFC 9610 §3.6).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapContactCardCopyArgs {
-    /// Source ContactCard id.
-    pub id: String,
-    /// `{ address-book-id -> true }` in the destination account.
-    pub address_book_ids: BTreeMap<String, bool>,
+/// Failure causes during a JMAP `ContactCard/copy` flow.
+#[derive(Debug)]
+pub enum JmapContactCardCopyError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The response carried no method response.
+    MissingResponse,
+    /// The inner send coroutine failed.
+    Send(JmapSendError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The method response could not be parsed.
+    ParseResponse(serde_json::Error),
+    /// The server returned a method-level error.
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapContactCardCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP ContactCard/copy failed"),
+            Self::MissingResponse => {
+                f.write_str("JMAP ContactCard/copy failed: missing response in method_responses")
+            }
+            Self::Send(..) => f.write_str("JMAP ContactCard/copy failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP ContactCard/copy failed: serialize args"),
+            Self::ParseResponse(..) => f.write_str("JMAP ContactCard/copy failed: parse response"),
+            Self::Method(..) => f.write_str("JMAP ContactCard/copy failed"),
+        }
+    }
+}
+
+impl Error for JmapContactCardCopyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapContactCardCopyError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapContactCardCopyError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapContactCardCopyError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
 }
 
 /// Per-object error returned in `ContactCard/copy` responses (RFC 8620
@@ -153,30 +194,26 @@ impl fmt::Display for JmapContactCardCopyItemError {
     }
 }
 
-/// Failure causes during a JMAP `ContactCard/copy` flow.
-#[derive(Debug, Error)]
-pub enum JmapContactCardCopyError {
-    /// The session names no account to address the call to.
-    #[error("JMAP ContactCard/copy failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The response carried no method response.
-    #[error("JMAP ContactCard/copy failed: missing response in method_responses")]
-    MissingResponse,
-    /// The inner send coroutine failed.
-    #[error("JMAP ContactCard/copy failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP ContactCard/copy failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The method response could not be parsed.
-    #[error("JMAP ContactCard/copy failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
-    /// The server returned a method-level error.
-    #[error("JMAP ContactCard/copy failed: {0}")]
-    Method(#[from] JmapMethodError),
+jmap_set_item_error!(JmapContactCardCopyItemError {
+    AlreadyExists => "alreadyExists",
+    NotFound => "notFound",
+    InvalidProperties => "invalidProperties",
+});
+
+/// Arguments for copying a single card between accounts via
+/// `ContactCard/copy` (RFC 9610 §3.6).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapContactCardCopyArgs {
+    /// Source ContactCard id.
+    pub id: String,
+    /// `{ address-book-id -> true }` in the destination account.
+    pub address_book_ids: BTreeMap<String, bool>,
 }
 
-/// Successful terminal output of [`JmapContactCardCopy`].
+jmap_call_error!(JmapContactCardCopyError);
+
+/// Successful output of [`jmap_contact_card_copy`].
 #[derive(Clone, Debug)]
 pub struct JmapContactCardCopyOutput {
     /// The new server state after the call.
@@ -185,91 +222,37 @@ pub struct JmapContactCardCopyOutput {
     pub created: BTreeMap<String, JmapContactCard>,
     /// The failed copies, keyed by client id.
     pub not_created: BTreeMap<String, JmapContactCardCopyItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `ContactCard/copy` method.
-pub struct JmapContactCardCopy {
-    state: State,
-}
+/// Copies the `cards` of the account `from_account_id` into the contacts
+/// account of the session (`ContactCard/copy`).
+pub async fn jmap_contact_card_copy<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    from_account_id: impl Into<String>,
+    cards: BTreeMap<String, JmapContactCardCopyArgs>,
+) -> Result<JmapContactCardCopyOutput, JmapContactCardCopyError> {
+    let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
 
-impl JmapContactCardCopy {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        from_account_id: impl Into<String>,
-        cards: BTreeMap<String, JmapContactCardCopyArgs>,
-    ) -> Result<Self, JmapContactCardCopyError> {
-        let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let args = ContactCardCopyArgs {
+        from_account_id: from_account_id.into(),
+        account_id,
+        create: cards,
+    };
 
-        let args = serde_json::to_value(ContactCardCopyArgs {
-            from_account_id: from_account_id.into(),
-            account_id,
-            create: cards,
-        })
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_CONTACTS_CAPABILITY.into()];
+    let request = jmap_request_one("ContactCard/copy", using, &args)
         .map_err(JmapContactCardCopyError::SerializeArgs)?;
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let response: SetResponse<JmapContactCard, JmapContactCardCopyItemError> =
+        serde_json::from_str(args.get()).map_err(JmapContactCardCopyError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add("ContactCard/copy", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_CONTACTS_CAPABILITY.into(),
-        ]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapContactCardCopy {
-    type Yield = JmapYield;
-    type Return = Result<JmapContactCardCopyOutput, JmapContactCardCopyError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapContactCardCopyError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<
-                    SetResponse<JmapContactCard, JmapContactCardCopyItemError>,
-                >(args.get())
-                {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapContactCardCopyOutput {
-                        new_state: r.new_state.unwrap_or_default(),
-                        created: r.created.unwrap_or_default(),
-                        not_created: r.not_created.unwrap_or_default(),
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapContactCardCopyError::ParseResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapContactCardCopyOutput {
+        new_state: response.new_state.unwrap_or_default(),
+        created: response.created.unwrap_or_default(),
+        not_created: response.not_created.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]
@@ -282,69 +265,15 @@ struct ContactCardCopyArgs {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::ToString};
+    use alloc::string::ToString;
 
-    use crate::rfc9610::contact_card::copy::*;
+    use serde_json::{from_value, json};
 
-    #[test]
-    fn refusal_without_new_state_returns_ok() {
-        let session: JmapSession = serde_json::from_value(serde_json::json!({
-            "username": "",
-            "accounts": {},
-            "primaryAccounts": { "urn:ietf:params:jmap:contacts": "a1" },
-            "capabilities": {},
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "",
-            "uploadUrl": "",
-            "eventSourceUrl": "",
-            "state": "",
-        }))
-        .unwrap();
-        let copy = JmapContactCardCopyArgs {
-            id: "k1".to_string(),
-            address_book_ids: BTreeMap::from([("b1".to_string(), true)]),
-        };
-        let cards = BTreeMap::from([("c1".to_string(), copy)]);
-        let auth = SecretString::from("Bearer t");
-        let mut coroutine = JmapContactCardCopy::new(&session, &auth, "a0", cards).unwrap();
-
-        let body = br#"{
-            "methodResponses": [["ContactCard/copy", {
-                "fromAccountId": "a0", "accountId": "a1",
-                "notCreated": {"c1": {"type": "notFound"}}
-            }, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
-
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_))
-        ));
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsRead)
-        ));
-        let out = match coroutine.resume(Some(&reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        };
-
-        assert_eq!(out.new_state, "");
-        assert!(matches!(
-            out.not_created["c1"],
-            JmapContactCardCopyItemError::NotFound { .. }
-        ));
-    }
+    use crate::{rfc8620::error::JmapSetItemError, rfc9610::contact_card::copy::*};
 
     #[test]
     fn already_exists_keeps_the_id_the_server_names() {
-        let refused: JmapContactCardCopyItemError = serde_json::from_value(serde_json::json!({
+        let refused: JmapContactCardCopyItemError = from_value(json!({
             "type": "alreadyExists",
             "existingId": "K1",
             "description": "d",
@@ -359,13 +288,14 @@ mod tests {
             refused.to_string(),
             "JMAP alreadyExists (existing id K1): d"
         );
+        let named = (refused.type_name(), refused.description());
+        assert_eq!(named, ("alreadyExists", Some("d")));
     }
 
     #[test]
     fn an_unmodelled_error_keeps_its_type_and_description() {
         let refused: JmapContactCardCopyItemError =
-            serde_json::from_value(serde_json::json!({ "type": "forbidden", "description": "d" }))
-                .unwrap();
+            from_value(json!({ "type": "forbidden", "description": "d" })).unwrap();
 
         assert!(matches!(
             &refused,

@@ -1,3 +1,5 @@
+//! # JMAP errors
+//!
 //! JMAP error objects (RFC 8620): the request-level error answering a
 //! request refused whole (§3.6.1), the method-level error returned in a
 //! failed method response (§3.6.2) and the per-object `Foo/set` error
@@ -202,6 +204,18 @@ pub enum JmapMethodError {
     },
 }
 
+impl JmapMethodError {
+    /// The error a method response named `error` reads as when its
+    /// arguments are no error object, the parse failure as description.
+    #[cfg(feature = "client")]
+    pub(crate) fn unreadable(err: serde_json::Error) -> Self {
+        Self::Other {
+            type_name: String::new(),
+            description: Some(err.to_string()),
+        }
+    }
+}
+
 impl fmt::Display for JmapMethodError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -302,19 +316,20 @@ impl fmt::Display for JmapMethodError {
     }
 }
 
-impl JmapMethodError {
-    /// The error a method response named `error` reads as when its
-    /// arguments are no error object, the parse failure as description.
-    #[cfg(feature = "client")]
-    pub(crate) fn unreadable(err: serde_json::Error) -> Self {
-        Self::Other {
-            type_name: String::new(),
-            description: Some(err.to_string()),
-        }
-    }
-}
-
 impl Error for JmapMethodError {}
+
+/// Per-object error returned in `Foo/set` responses (RFC 8620 §5.3).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapSetError {
+    /// The wire error type (`invalidProperties`, `forbidden`, …).
+    pub r#type: String,
+    /// Optional human-readable detail.
+    pub description: Option<String>,
+    /// The properties the error relates to, when applicable.
+    #[serde(default)]
+    pub properties: Vec<String>,
+}
 
 /// Writes one wire error type the way [`JmapMethodError`] displays its
 /// own, followed by its description when the server gave one; the
@@ -348,17 +363,84 @@ pub(crate) fn write_properties(
     Ok(())
 }
 
-/// Per-object error returned in `Foo/set` responses (RFC 8620 §5.3).
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapSetError {
-    /// The wire error type (`invalidProperties`, `forbidden`, …).
-    pub r#type: String,
-    /// Optional human-readable detail.
-    pub description: Option<String>,
-    /// The properties the error relates to, when applicable.
-    #[serde(default)]
-    pub properties: Vec<String>,
+/// The SetError a JMAP method answers for one object it refused: its
+/// type, the properties it names and its description (RFC 8620 §5.3).
+pub trait JmapSetItemError {
+    /// The human-readable description, if the server gave one.
+    fn description(&self) -> Option<&str>;
+    /// The properties an `invalidProperties` refusal names, none for any
+    /// other.
+    fn properties(&self) -> &[String];
+    /// The SetError type, as the server names it.
+    fn type_name(&self) -> &str;
+}
+
+/// Implements [`JmapSetItemError`] for a per-object error enum: each
+/// variant listed with its SetError type, plus `Other { type_name, .. }`;
+/// every variant carries a `description`, `InvalidProperties` its
+/// `properties`.
+macro_rules! jmap_set_item_error {
+    ($error:ty { $($variant:ident => $type_name:literal),* $(,)? }) => {
+        impl $crate::rfc8620::error::JmapSetItemError for $error {
+            fn description(&self) -> Option<&str> {
+                match self {
+                    $(Self::$variant { description, .. } => description.as_deref(),)*
+                    Self::Other { description, .. } => description.as_deref(),
+                }
+            }
+
+            fn properties(&self) -> &[::alloc::string::String] {
+                match self {
+                    Self::InvalidProperties { properties, .. } => properties,
+                    _ => &[],
+                }
+            }
+
+            fn type_name(&self) -> &str {
+                match self {
+                    $(Self::$variant { .. } => $type_name,)*
+                    Self::Other { type_name, .. } => type_name,
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use jmap_set_item_error;
+
+/// The suffix a refused write is worded with: `: ` and its SetError
+/// type, the properties it names in backticks, then its description
+/// without its trailing dots, sanitised ([`jmap_text_sanitize`]).
+pub fn jmap_set_item_error_format<E: JmapSetItemError + ?Sized>(err: &E) -> String {
+    let mut msg = String::from(": ");
+    msg.push_str(err.type_name());
+
+    if !err.properties().is_empty() {
+        msg.push_str(" (`");
+        msg.push_str(&err.properties().join("`, `"));
+        msg.push_str("`)");
+    }
+
+    if let Some(desc) = err.description() {
+        msg.push_str(": ");
+        msg.push_str(desc.trim_end_matches(['.', '\n']));
+    }
+
+    jmap_text_sanitize(&msg)
+}
+
+/// Replaces the control and bidi characters of `text` with U+FFFD, the
+/// text a server gave made safe to print on a terminal.
+pub fn jmap_text_sanitize(text: &str) -> String {
+    let unsafe_char =
+        |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+
+    text.chars()
+        .map(|c| match unsafe_char(c) {
+            true => char::REPLACEMENT_CHARACTER,
+            false => c,
+        })
+        .collect()
 }
 
 #[cfg(test)]

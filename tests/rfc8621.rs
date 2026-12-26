@@ -1,51 +1,64 @@
-//! Tests for RFC 8621: JMAP for Mail.
+//! # RFC 8621 tests
 //!
-//! All tests resume JMAP coroutines against pre-crafted in-memory HTTP
-//! response buffers. No network connection is made.
+//! JMAP for Mail through the public API: the coroutines on a scripted host
+//! answering with canned HTTP responses, no network, and the mail types.
 
-use std::collections::BTreeMap;
+extern crate alloc;
 
+mod scripted;
+
+use std::{collections::BTreeMap, error::Error};
+
+use io_free::io::Io;
+use io_http::{
+    coroutine::{Http, HttpOutput, HttpSendError},
+    rfc9112::send::Http11SendError,
+};
 use io_jmap::{
-    coroutine::*,
     rfc8620::{
         error::JmapMethodError,
         get::JmapGetError,
+        send::JmapSendError,
         session::{JmapSession, JmapSessionAccountError},
+        set::JmapSetError,
     },
     rfc8621::{
         email::{
             copy::*,
-            get::{JmapEmailGet, JmapEmailGetError, JmapEmailGetOptions, JmapEmailGetOutput},
+            get::{JmapEmailGetError, JmapEmailGetOptions, JmapEmailGetOutput, jmap_email_get},
             import::*,
             parse::*,
             query::{
-                JmapEmailComparator, JmapEmailQuery, JmapEmailQueryError, JmapEmailQueryOptions,
-                JmapEmailQueryOutput,
+                JmapEmailComparator, JmapEmailQueryError, JmapEmailQueryOptions,
+                JmapEmailQueryOutput, jmap_email_query,
             },
             set::*,
         },
         email_submission::{JmapEmailSubmissionSetItemError, cancel::*, set::*},
-        identity::set::JmapIdentityUpdate,
         mailbox::{
             get::{
-                JmapMailboxGet, JmapMailboxGetError, JmapMailboxGetOptions, JmapMailboxGetOutput,
+                JmapMailboxGetError, JmapMailboxGetOptions, JmapMailboxGetOutput, jmap_mailbox_get,
             },
             query::{
-                JmapMailboxQuery, JmapMailboxQueryError, JmapMailboxQueryOptions,
-                JmapMailboxQueryOutput,
+                JmapMailboxQueryError, JmapMailboxQueryOptions, JmapMailboxQueryOutput,
+                jmap_mailbox_query,
             },
             set::{
-                JmapMailboxCreate, JmapMailboxSet, JmapMailboxSetArgs, JmapMailboxSetError,
-                JmapMailboxSetItemError, JmapMailboxSetOutput, JmapMailboxUpdate,
+                JmapMailboxCreate, JmapMailboxSetArgs, JmapMailboxSetError, JmapMailboxSetOutput,
+                jmap_mailbox_set,
             },
         },
-        vacation_response::get::{JmapVacationResponseGet, JmapVacationResponseGetError},
+        vacation_response::get::{JmapVacationResponseGetError, jmap_vacation_response_get},
     },
 };
 use secrecy::SecretString;
-use serde_json::{Value, from_value, json};
+use serde_json::Value;
+
+use crate::scripted::{body, ok, request, run, script, send};
 
 /// A minimal session object with a single mail account `acc1`.
+const IO: Io<Http> = Io::new();
+
 const SESSION_JSON: &[u8] = br#"{
   "username": "user@example.com",
   "accounts": {
@@ -79,117 +92,54 @@ fn make_token() -> SecretString {
     SecretString::from("Bearer test-token")
 }
 
-fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
-    let mut response = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    response.extend_from_slice(body);
-    response
-}
-
-fn http_ok(body: &[u8]) -> Vec<u8> {
-    http_response("200 OK", body)
-}
-
 fn run_mailbox_query(
-    http_response_bytes: &[u8],
-) -> JmapCoroutineState<JmapYield, Result<JmapMailboxQueryOutput, JmapMailboxQueryError>> {
+    reply: HttpOutput<'static>,
+) -> Result<JmapMailboxQueryOutput, JmapMailboxQueryError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine =
-        JmapMailboxQuery::new(&session, &token, JmapMailboxQueryOptions::default()).unwrap();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_)) => arg = None,
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return any,
-        }
-    }
+    let opts = JmapMailboxQueryOptions::default();
+    run(jmap_mailbox_query(IO, &session, &token, opts), reply)
 }
 
 fn run_mailbox_get(
-    http_response_bytes: &[u8],
+    reply: HttpOutput<'static>,
     ids: Option<Vec<String>>,
-) -> JmapCoroutineState<JmapYield, Result<JmapMailboxGetOutput, JmapMailboxGetError>> {
+) -> Result<JmapMailboxGetOutput, JmapMailboxGetError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapMailboxGet::new(
-        &session,
-        &token,
-        JmapMailboxGetOptions {
-            ids,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_)) => arg = None,
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return any,
-        }
-    }
+    let opts = JmapMailboxGetOptions {
+        ids,
+        ..Default::default()
+    };
+    run(jmap_mailbox_get(IO, &session, &token, opts), reply)
 }
 
 fn run_mailbox_set(
-    http_response_bytes: &[u8],
+    reply: HttpOutput<'static>,
     args: JmapMailboxSetArgs,
-) -> JmapCoroutineState<JmapYield, Result<JmapMailboxSetOutput, JmapMailboxSetError>> {
+) -> Result<JmapMailboxSetOutput, JmapMailboxSetError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapMailboxSet::new(&session, &token, args).unwrap();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_)) => arg = None,
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return any,
-        }
-    }
+    run(jmap_mailbox_set(IO, &session, &token, args), reply)
 }
 
 fn run_email_query(
-    http_response_bytes: &[u8],
-) -> JmapCoroutineState<JmapYield, Result<JmapEmailQueryOutput, JmapEmailQueryError>> {
+    reply: HttpOutput<'static>,
+) -> Result<JmapEmailQueryOutput, JmapEmailQueryError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine =
-        JmapEmailQuery::new(&session, &token, JmapEmailQueryOptions::default()).unwrap();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_)) => arg = None,
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return any,
-        }
-    }
+    let opts = JmapEmailQueryOptions::default();
+    run(jmap_email_query(IO, &session, &token, opts), reply)
 }
 
 fn run_email_get(
-    http_response_bytes: &[u8],
+    reply: HttpOutput<'static>,
     ids: Vec<String>,
-) -> JmapCoroutineState<JmapYield, Result<JmapEmailGetOutput, JmapEmailGetError>> {
+) -> Result<JmapEmailGetOutput, JmapEmailGetError> {
     let session = make_session();
     let token = make_token();
-    let mut coroutine =
-        JmapEmailGet::new(&session, &token, ids, JmapEmailGetOptions::default()).unwrap();
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_)) => arg = None,
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(http_response_bytes),
-            any => return any,
-        }
-    }
+    let opts = JmapEmailGetOptions::default();
+    run(jmap_email_get(IO, &session, &token, ids, opts), reply)
 }
 
 #[test]
@@ -209,8 +159,8 @@ fn mailbox_query_ok() {
       "sessionState": "s1"
     }"#;
 
-    match run_mailbox_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxQueryOutput { mailboxes, .. })) => {
+    match run_mailbox_query(ok(body)) {
+        Ok(JmapMailboxQueryOutput { mailboxes, .. }) => {
             assert_eq!(mailboxes.len(), 2, "expected 2 mailboxes");
             assert_eq!(mailboxes[0].id.as_deref(), Some("mbox1"));
             assert_eq!(mailboxes[0].name.as_deref(), Some("Inbox"));
@@ -235,7 +185,7 @@ fn mailbox_query_keeps_the_query_order() {
       "sessionState": "s1"
     }"#;
 
-    let JmapCoroutineState::Complete(Ok(out)) = run_mailbox_query(&http_ok(body)) else {
+    let Ok(out) = run_mailbox_query(ok(body)) else {
         panic!("the query did not complete");
     };
     let ids: Vec<_> = out.mailboxes.iter().map(|m| m.id.as_deref()).collect();
@@ -256,7 +206,7 @@ fn mailbox_query_keeps_a_mailbox_that_does_not_deserialize() {
       "sessionState": "s1"
     }"#;
 
-    let JmapCoroutineState::Complete(Ok(out)) = run_mailbox_query(&http_ok(body)) else {
+    let Ok(out) = run_mailbox_query(ok(body)) else {
         panic!("the query did not complete");
     };
     let ids: Vec<_> = out.mailboxes.iter().map(|m| m.id.as_deref()).collect();
@@ -276,10 +226,10 @@ fn mailbox_query_empty() {
       "sessionState": "s1"
     }"#;
 
-    match run_mailbox_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxQueryOutput {
+    match run_mailbox_query(ok(body)) {
+        Ok(JmapMailboxQueryOutput {
             mailboxes, total, ..
-        })) => {
+        }) => {
             assert!(mailboxes.is_empty(), "expected no mailboxes");
             assert_eq!(total, None, "no total expected");
         }
@@ -301,13 +251,13 @@ fn mailbox_query_with_total() {
       "sessionState": "s1"
     }"#;
 
-    match run_mailbox_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxQueryOutput {
+    match run_mailbox_query(ok(body)) {
+        Ok(JmapMailboxQueryOutput {
             mailboxes,
             total,
             position,
             ..
-        })) => {
+        }) => {
             assert_eq!(mailboxes.len(), 1);
             assert_eq!(total, Some(3), "total should be 3");
             assert_eq!(position, 0, "position should be 0");
@@ -325,10 +275,10 @@ fn mailbox_query_method_error() {
       "sessionState": "s1"
     }"#;
 
-    match run_mailbox_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Err(err)) => {
+    match run_mailbox_query(ok(body)) {
+        Err(err) => {
             assert!(
-                err.to_string().contains("unknownMethod"),
+                chain_text(&err).contains("unknownMethod"),
                 "expected unknownMethod error, got: {err}"
             );
         }
@@ -345,8 +295,8 @@ fn mailbox_query_missing_get_response() {
       "sessionState": "s1"
     }"#;
 
-    match run_mailbox_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Err(err)) => {
+    match run_mailbox_query(ok(body)) {
+        Err(err) => {
             assert!(
                 err.to_string().contains("missing"),
                 "expected missing response error, got: {err}"
@@ -358,12 +308,10 @@ fn mailbox_query_missing_get_response() {
 
 #[test]
 fn mailbox_query_http_error() {
-    let response = http_response("401 Unauthorized", b"{}");
-
-    match run_mailbox_query(&response) {
-        JmapCoroutineState::Complete(Err(err)) => {
+    match run_mailbox_query(send(401, b"{}")) {
+        Err(err) => {
             assert!(
-                err.to_string().contains("401"),
+                chain_text(&err).contains("401"),
                 "expected 401 error, got: {err}"
             );
         }
@@ -384,13 +332,13 @@ fn mailbox_get_ok() {
       "sessionState": "s1"
     }"#;
 
-    match run_mailbox_get(&http_ok(body), Some(vec!["mbox1".to_owned()])) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxGetOutput {
+    match run_mailbox_get(ok(body), Some(vec!["mbox1".to_owned()])) {
+        Ok(JmapMailboxGetOutput {
             mailboxes,
             not_found,
             new_state,
             ..
-        })) => {
+        }) => {
             assert!(not_found.is_empty(), "expected no not_found");
             assert_eq!(new_state, "s1");
             assert_eq!(mailboxes.len(), 1);
@@ -415,14 +363,14 @@ fn mailbox_get_not_found() {
     }"#;
 
     match run_mailbox_get(
-        &http_ok(body),
+        ok(body),
         Some(vec!["mbox1".to_owned(), "mbox-missing".to_owned()]),
     ) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxGetOutput {
+        Ok(JmapMailboxGetOutput {
             mailboxes,
             not_found,
             ..
-        })) => {
+        }) => {
             assert_eq!(mailboxes.len(), 1, "expected 1 found mailbox");
             assert_eq!(not_found, vec!["mbox-missing"], "expected not_found");
         }
@@ -447,8 +395,8 @@ fn mailbox_get_all() {
       "sessionState": "s2"
     }"#;
 
-    match run_mailbox_get(&http_ok(body), None) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxGetOutput { mailboxes, .. })) => {
+    match run_mailbox_get(ok(body), None) {
+        Ok(JmapMailboxGetOutput { mailboxes, .. }) => {
             assert_eq!(mailboxes.len(), 3, "expected 3 mailboxes");
         }
         other => panic!("unexpected result: {other:?}"),
@@ -469,7 +417,7 @@ fn mailbox_set_create_ok() {
       "sessionState": "s2"
     }"#;
 
-    let mut create = std::collections::BTreeMap::new();
+    let mut create = BTreeMap::new();
     create.insert(
         "new-mbox".to_owned(),
         JmapMailboxCreate {
@@ -482,13 +430,13 @@ fn mailbox_set_create_ok() {
         ..Default::default()
     };
 
-    match run_mailbox_set(&http_ok(body), args) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxSetOutput {
+    match run_mailbox_set(ok(body), args) {
+        Ok(JmapMailboxSetOutput {
             created,
             new_state,
             not_created,
             ..
-        })) => {
+        }) => {
             assert_eq!(new_state, "s2");
             assert!(not_created.is_empty(), "expected no not_created");
             let mbox = created
@@ -521,13 +469,13 @@ fn mailbox_set_destroy_ok() {
         ..Default::default()
     };
 
-    match run_mailbox_set(&http_ok(body), args) {
-        JmapCoroutineState::Complete(Ok(JmapMailboxSetOutput {
+    match run_mailbox_set(ok(body), args) {
+        Ok(JmapMailboxSetOutput {
             destroyed,
             new_state,
             not_destroyed,
             ..
-        })) => {
+        }) => {
             assert_eq!(new_state, "s3");
             assert!(not_destroyed.is_empty(), "expected no not_destroyed");
             assert_eq!(destroyed, vec!["mbox1".to_owned()]);
@@ -553,8 +501,8 @@ fn email_query_ok() {
       "sessionState": "s1"
     }"#;
 
-    match run_email_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Ok(JmapEmailQueryOutput { emails, .. })) => {
+    match run_email_query(ok(body)) {
+        Ok(JmapEmailQueryOutput { emails, .. }) => {
             assert_eq!(emails.len(), 2, "expected 2 emails");
             assert_eq!(emails[0].id.as_deref(), Some("email1"));
             assert_eq!(emails[0].thread_id.as_deref(), Some("thread1"));
@@ -579,7 +527,7 @@ fn email_query_keeps_the_query_order() {
       "sessionState": "s1"
     }"#;
 
-    let JmapCoroutineState::Complete(Ok(out)) = run_email_query(&http_ok(body)) else {
+    let Ok(out) = run_email_query(ok(body)) else {
         panic!("the query did not complete");
     };
     let ids: Vec<_> = out.emails.iter().map(|e| e.id.as_deref()).collect();
@@ -596,7 +544,7 @@ fn email_query_keeps_what_its_get_did_not_find() {
       "sessionState": "s1"
     }"#;
 
-    let JmapCoroutineState::Complete(Ok(out)) = run_email_query(&http_ok(body)) else {
+    let Ok(out) = run_email_query(ok(body)) else {
         panic!("the query did not complete");
     };
     let ids: Vec<_> = out.emails.iter().map(|e| e.id.as_deref()).collect();
@@ -614,8 +562,8 @@ fn email_query_empty() {
       "sessionState": "s1"
     }"#;
 
-    match run_email_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Ok(JmapEmailQueryOutput { emails, .. })) => {
+    match run_email_query(ok(body)) {
+        Ok(JmapEmailQueryOutput { emails, .. }) => {
             assert!(emails.is_empty(), "expected no emails");
         }
         other => panic!("unexpected result: {other:?}"),
@@ -631,10 +579,10 @@ fn email_query_method_error() {
       "sessionState": "s1"
     }"#;
 
-    match run_email_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Err(err)) => {
+    match run_email_query(ok(body)) {
+        Err(err) => {
             assert!(
-                err.to_string().contains("invalidArguments"),
+                chain_text(&err).contains("invalidArguments"),
                 "expected invalidArguments error, got: {err}"
             );
         }
@@ -651,10 +599,8 @@ fn email_query_anchor_not_found() {
       "sessionState": "s1"
     }"#;
 
-    match run_email_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Err(JmapEmailQueryError::QueryMethod(
-            JmapMethodError::AnchorNotFound { .. },
-        ))) => {}
+    match run_email_query(ok(body)) {
+        Err(JmapEmailQueryError::QueryMethod(JmapMethodError::AnchorNotFound { .. })) => {}
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -668,10 +614,10 @@ fn email_query_unsupported_sort() {
       "sessionState": "s1"
     }"#;
 
-    match run_email_query(&http_ok(body)) {
-        JmapCoroutineState::Complete(Err(JmapEmailQueryError::QueryMethod(
-            err @ JmapMethodError::UnsupportedSort { .. },
-        ))) => assert_eq!(err.to_string(), "JMAP unsupportedSort: size"),
+    match run_email_query(ok(body)) {
+        Err(JmapEmailQueryError::QueryMethod(err @ JmapMethodError::UnsupportedSort { .. })) => {
+            assert_eq!(err.to_string(), "JMAP unsupportedSort: size")
+        }
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -712,18 +658,7 @@ fn email_query_window_args() {
 fn email_query_args(opts: JmapEmailQueryOptions) -> Value {
     let session = make_session();
     let token = make_token();
-    let mut coroutine = JmapEmailQuery::new(&session, &token, opts).unwrap();
-
-    let JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) = coroutine.resume(None) else {
-        panic!("expected WantsWrite");
-    };
-
-    let start = bytes
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP head end")
-        + 4;
-    let request: Value = serde_json::from_slice(&bytes[start..]).unwrap();
+    let request: Value = body(&request(jmap_email_query(IO, &session, &token, opts)));
 
     assert_eq!(request["methodCalls"][0][0], "Email/query");
     request["methodCalls"][0][1].clone()
@@ -742,13 +677,13 @@ fn email_get_ok() {
       "sessionState": "s1"
     }"#;
 
-    match run_email_get(&http_ok(body), vec!["email1".to_owned()]) {
-        JmapCoroutineState::Complete(Ok(JmapEmailGetOutput {
+    match run_email_get(ok(body), vec!["email1".to_owned()]) {
+        Ok(JmapEmailGetOutput {
             emails,
             not_found,
             new_state,
             ..
-        })) => {
+        }) => {
             assert!(not_found.is_empty(), "expected no not_found");
             assert_eq!(new_state, "s1");
             assert_eq!(emails.len(), 1);
@@ -772,10 +707,10 @@ fn email_get_not_found() {
       "sessionState": "s1"
     }"#;
 
-    match run_email_get(&http_ok(body), vec!["email-missing".to_owned()]) {
-        JmapCoroutineState::Complete(Ok(JmapEmailGetOutput {
+    match run_email_get(ok(body), vec!["email-missing".to_owned()]) {
+        Ok(JmapEmailGetOutput {
             emails, not_found, ..
-        })) => {
+        }) => {
             assert!(emails.is_empty(), "expected no emails in list");
             assert_eq!(not_found, vec!["email-missing"]);
         }
@@ -797,7 +732,7 @@ fn email_get_keeps_an_email_that_does_not_deserialize() {
     }"#;
 
     let ids = vec!["e1".to_owned(), "e2".to_owned()];
-    let JmapCoroutineState::Complete(Ok(out)) = run_email_get(&http_ok(body), ids) else {
+    let Ok(out) = run_email_get(ok(body), ids) else {
         panic!("the get did not complete");
     };
     let ids: Vec<_> = out.emails.iter().map(|e| e.id.as_deref()).collect();
@@ -815,45 +750,9 @@ fn email_get_list_that_is_no_array_fails() {
     }"#;
 
     assert!(matches!(
-        run_email_get(&http_ok(body), Vec::new()),
-        JmapCoroutineState::Complete(Err(JmapEmailGetError::Get(JmapGetError::ParseResponse(_))))
+        run_email_get(ok(body), Vec::new()),
+        Err(JmapEmailGetError::Get(JmapGetError::ParseResponse(_)))
     ));
-}
-
-#[test]
-fn the_standard_set_errors_are_typed() {
-    for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
-        let error = json!({"type": name, "description": "d"});
-        let expected = format!("JMAP {name}: d");
-
-        let set: JmapEmailSetItemError = from_value(error.clone()).unwrap();
-        assert!(
-            !matches!(set, JmapEmailSetItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(set.to_string(), expected);
-
-        let copy: JmapEmailCopyItemError = from_value(error.clone()).unwrap();
-        assert!(
-            !matches!(copy, JmapEmailCopyItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(copy.to_string(), expected);
-
-        let import: JmapEmailImportItemError = from_value(error.clone()).unwrap();
-        assert!(
-            !matches!(import, JmapEmailImportItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(import.to_string(), expected);
-
-        let mailbox: JmapMailboxSetItemError = from_value(error).unwrap();
-        assert!(
-            !matches!(mailbox, JmapMailboxSetItemError::Other { .. }),
-            "{name}"
-        );
-        assert_eq!(mailbox.to_string(), expected);
-    }
 }
 
 #[test]
@@ -871,8 +770,9 @@ fn email_set_reads_a_refused_keyword_update() {
 
     let mut args = JmapEmailSetArgs::default();
     args.set_keyword("e1", "$seen");
-    let coroutine = JmapEmailSet::new(&make_session(), &make_token(), args).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("refusal read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_set(IO, &session, &token, args);
+    let out = run(coroutine, ok(body)).expect("refusal read");
 
     let refused = &out.not_updated["e1"];
     assert!(matches!(
@@ -882,47 +782,42 @@ fn email_set_reads_a_refused_keyword_update() {
     assert_eq!(refused.to_string(), "JMAP forbidden: read-only mailbox");
 }
 
-/// Resumes `coroutine` to completion, answering its one read with `reply`.
-fn complete<C: JmapCoroutine<Yield = JmapYield>>(mut coroutine: C, reply: &[u8]) -> C::Return {
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_)) => {}
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => arg = Some(reply),
-            JmapCoroutineState::Complete(out) => return out,
-        }
-    }
-}
-
+/// The coroutine fails before sending anything: no request is asked.
 #[test]
 fn constructor_without_a_primary_account_fails() {
     let mut session = make_session();
+    let token = make_token();
     let opts = JmapEmailGetOptions::default;
 
     session.primary_accounts.clear();
     assert!(matches!(
-        JmapEmailGet::new(&session, &make_token(), Vec::new(), opts()),
+        script(jmap_email_get(IO, &session, &token, Vec::new(), opts()), vec![]).output,
         Err(JmapEmailGetError::Account(JmapSessionAccountError(capability)))
             if capability == "urn:ietf:params:jmap:mail"
     ));
     assert!(matches!(
-        JmapVacationResponseGet::new(&session, &make_token()),
+        script(jmap_vacation_response_get(IO, &session, &token), vec![]).output,
         Err(JmapVacationResponseGetError::Account(_))
     ));
 
     let mail = "urn:ietf:params:jmap:mail".to_owned();
     session.primary_accounts.insert(mail, String::new());
     assert!(matches!(
-        JmapEmailGet::new(&session, &make_token(), Vec::new(), opts()),
+        script(
+            jmap_email_get(IO, &session, &token, Vec::new(), opts()),
+            vec![]
+        )
+        .output,
         Err(JmapEmailGetError::Account(_))
     ));
 }
 
+/// The coroutine sends its request, addressed to the mail account.
 #[test]
 fn vacation_response_get_falls_back_to_the_mail_account() {
-    let coroutine = JmapVacationResponseGet::new(&make_session(), &make_token());
-    assert!(coroutine.is_ok());
+    let (session, token) = (make_session(), make_token());
+    let request = request(jmap_vacation_response_get(IO, &session, &token));
+    assert_eq!(body(&request)["methodCalls"][0][1]["accountId"], "acc1");
 }
 
 fn submission_create() -> BTreeMap<String, JmapEmailSubmissionCreate> {
@@ -947,9 +842,9 @@ fn email_submission_set_refusal_without_new_state() {
       "sessionState": "s1"
     }"#;
 
-    let coroutine =
-        JmapEmailSubmissionSet::new(&make_session(), &make_token(), submission_create()).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("refusal read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_submission_set(IO, &session, &token, submission_create());
+    let out = run(coroutine, ok(body)).expect("refusal read");
 
     assert_eq!(out.new_state, "");
     assert!(matches!(
@@ -982,8 +877,9 @@ fn email_submission_set_reads_the_implicit_email_set() {
         on_success_update_email: Some(BTreeMap::from([("#c1".to_owned(), patch)])),
         on_success_destroy_email: None,
     };
-    let coroutine = JmapEmailSubmissionSet::new(&make_session(), &make_token(), args).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("submission read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_submission_set(IO, &session, &token, args);
+    let out = run(coroutine, ok(body)).expect("submission read");
 
     assert!(out.created.contains_key("c1"));
 
@@ -1014,8 +910,9 @@ fn email_submission_set_keeps_a_failed_implicit_email_set() {
         on_success_update_email: None,
         on_success_destroy_email: Some(vec!["#c1".to_owned()]),
     };
-    let coroutine = JmapEmailSubmissionSet::new(&make_session(), &make_token(), args).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("submission read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_submission_set(IO, &session, &token, args);
+    let out = run(coroutine, ok(body)).expect("submission read");
 
     assert!(out.created.contains_key("c1"));
     assert!(matches!(
@@ -1038,8 +935,9 @@ fn email_submission_cancel_refusal_with_null_new_state() {
     }"#;
 
     let ids = vec!["S1".to_owned()];
-    let coroutine = JmapEmailSubmissionCancel::new(&make_session(), &make_token(), ids).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("refusal read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_submission_cancel(IO, &session, &token, ids);
+    let out = run(coroutine, ok(body)).expect("refusal read");
 
     assert_eq!(out.new_state, "");
     assert!(matches!(
@@ -1067,8 +965,9 @@ fn email_import_refusal_without_new_state() {
         received_at: None,
     };
     let emails = BTreeMap::from([("m0".to_owned(), import)]);
-    let coroutine = JmapEmailImport::new(&make_session(), &make_token(), emails).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("refusal read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_import(IO, &session, &token, emails);
+    let out = run(coroutine, ok(body)).expect("refusal read");
 
     assert_eq!(out.new_state, "");
     assert!(out.not_created.contains_key("m0"));
@@ -1094,8 +993,9 @@ fn email_copy_refusal_without_new_state() {
         received_at: None,
     };
     let emails = BTreeMap::from([("m0".to_owned(), copy)]);
-    let coroutine = JmapEmailCopy::new(&make_session(), &make_token(), "acc0", emails).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("refusal read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_copy(IO, &session, &token, "acc0", emails);
+    let out = run(coroutine, ok(body)).expect("refusal read");
 
     assert_eq!(out.new_state, "");
     assert!(matches!(
@@ -1120,45 +1020,329 @@ fn email_parse_reads_a_null_parsed() {
 
     let blob_ids = vec!["b1".to_owned(), "b2".to_owned()];
     let opts = JmapEmailParseOptions::default();
-    let coroutine = JmapEmailParse::new(&make_session(), &make_token(), blob_ids, opts).unwrap();
-    let out = complete(coroutine, &http_ok(body)).expect("lists read");
+    let (session, token) = (make_session(), make_token());
+    let coroutine = jmap_email_parse(IO, &session, &token, blob_ids, opts);
+    let out = run(coroutine, ok(body)).expect("lists read");
 
     assert!(out.parsed.is_empty());
     assert_eq!(out.not_parsable, vec!["b1"]);
     assert_eq!(out.not_found, vec!["b2"]);
 }
 
+/// The messages of `err` and its sources, joined as an application prints
+/// the whole cause.
+fn chain_text(err: &(dyn Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut cur = err.source();
+
+    while let Some(err) = cur {
+        text.push_str(": ");
+        text.push_str(&err.to_string());
+        cur = err.source();
+    }
+
+    text
+}
+
+/// Whether `err` or one of its sources is `JmapSendError::HttpStatus` of
+/// `status`.
+fn chain_has_status(err: &(dyn Error + 'static), status: u16) -> bool {
+    let mut cur = Some(err);
+
+    while let Some(err) = cur {
+        if let Some(JmapSendError::HttpStatus(found)) = err.downcast_ref() {
+            return *found == status;
+        }
+
+        cur = err.source();
+    }
+
+    false
+}
+
+/// A lost connection, a method refusal and an HTTP refusal each read as
+/// their own variant.
 #[test]
-fn mailbox_update_clears_a_nullable_property() {
-    let patch = JmapMailboxUpdate {
-        parent_id: Some(None),
-        role: Some(None),
-        ..Default::default()
-    };
-    assert_eq!(
-        serde_json::to_value(patch).unwrap(),
-        serde_json::json!({ "parentId": null, "role": null })
+fn email_get_tells_lost_connection_from_refusal() {
+    let eof = HttpOutput::Send(Err(HttpSendError::Send(Http11SendError::Eof)));
+    let err = run_email_get(eof, vec![]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            JmapEmailGetError::Get(JmapGetError::Send(JmapSendError::Send(_)))
+        ),
+        "{err:?}"
     );
 
-    let patch = JmapMailboxUpdate {
-        parent_id: Some(Some("m1".to_owned())),
-        ..Default::default()
-    };
-    assert_eq!(
-        serde_json::to_value(patch).unwrap(),
-        serde_json::json!({ "parentId": "m1" })
+    let body = br#"{"methodResponses":[["error",{"type":"forbidden"},"c0"]],"sessionState":"s"}"#;
+    let err = run_email_get(ok(body), vec![]).unwrap_err();
+    assert!(
+        matches!(err, JmapEmailGetError::Get(JmapGetError::Method(_))),
+        "{err:?}"
     );
+
+    let err = run_email_get(send(429, b""), vec![]).unwrap_err();
+    assert!(chain_has_status(&err, 429), "{err:?}");
 }
 
 #[test]
-fn identity_update_clears_a_nullable_property() {
-    let patch = JmapIdentityUpdate {
-        reply_to: Some(None),
-        bcc: Some(None),
-        ..Default::default()
-    };
-    assert_eq!(
-        serde_json::to_value(patch).unwrap(),
-        serde_json::json!({ "replyTo": null, "bcc": null })
+fn mailbox_set_tells_lost_connection_from_refusal() {
+    let eof = HttpOutput::Send(Err(HttpSendError::Send(Http11SendError::Eof)));
+    let err = run_mailbox_set(eof, Default::default()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            JmapMailboxSetError::Set(JmapSetError::Send(JmapSendError::Send(_)))
+        ),
+        "{err:?}"
     );
+
+    let err = run_mailbox_set(send(403, b""), Default::default()).unwrap_err();
+    assert!(chain_has_status(&err, 403), "{err:?}");
+}
+
+mod email_import {
+    use alloc::{collections::BTreeMap, string::ToString, vec};
+
+    use io_free::io::Io;
+    use io_http::coroutine::Http;
+    use io_jmap::{rfc8620::session::JmapSession, rfc8621::email::import::*};
+    use secrecy::SecretString;
+
+    use crate::scripted::*;
+
+    const IO: Io<Http> = Io::new();
+
+    /// Runs one `Email/import` of `m0` against the response `body`.
+    fn import(body: &[u8]) -> JmapEmailImportOutput {
+        let session: JmapSession = serde_json::from_value(serde_json::json!({
+            "username": "",
+            "accounts": {},
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "a1" },
+            "capabilities": {},
+            "apiUrl": "https://api.example.com/jmap/",
+            "downloadUrl": "",
+            "uploadUrl": "",
+            "eventSourceUrl": "",
+            "state": "",
+        }))
+        .unwrap();
+        let import = JmapEmailImportArgs {
+            blob_id: "b1".to_string(),
+            mailbox_ids: BTreeMap::from([("drafts".to_string(), true)]),
+            keywords: None,
+            received_at: None,
+        };
+        let emails = BTreeMap::from([("m0".to_string(), import)]);
+        let auth = SecretString::from("Bearer t");
+        let coroutine = jmap_email_import(IO, &session, &auth, emails);
+
+        script(coroutine, vec![ok(body)])
+            .output
+            .expect("the import did not complete")
+    }
+
+    /// Fastmail answers `notCreated: null` when every import landed, which
+    /// RFC 8620 §5.3 allows of a create map.
+    #[test]
+    fn a_null_map_reads_as_empty() {
+        let out = import(
+            br#"{
+                "methodResponses": [["Email/import", {
+                    "accountId": "a1", "oldState": "e1", "newState": "e2",
+                    "created": {"m0": {"id": "E1", "blobId": "b1"}}, "notCreated": null
+                }, "c0"]],
+                "sessionState": "s1"
+            }"#,
+        );
+
+        assert!(out.not_created.is_empty());
+        assert_eq!(out.created["m0"].id.as_deref(), Some("E1"));
+    }
+
+    /// Fastmail refuses an import of a message the account holds with
+    /// `alreadyExists`, naming the existing email (RFC 8621 §4.8).
+    #[test]
+    fn a_duplicate_names_the_existing_email() {
+        let out = import(
+            br#"{
+                "methodResponses": [["Email/import", {
+                    "accountId": "a1", "oldState": "e1", "newState": "e1",
+                    "created": null,
+                    "notCreated": {"m0": {"type": "alreadyExists", "existingId": "E1"}}
+                }, "c0"]],
+                "sessionState": "s1"
+            }"#,
+        );
+
+        assert!(matches!(
+            &out.not_created["m0"],
+            JmapEmailImportItemError::AlreadyExists { existing_id, .. } if existing_id == "E1"
+        ));
+        assert_eq!(
+            out.not_created["m0"].to_string(),
+            "JMAP alreadyExists (existing id E1)"
+        );
+    }
+
+    #[test]
+    fn an_unmodelled_error_keeps_its_type_and_description() {
+        let out = import(
+            br#"{
+                "methodResponses": [["Email/import", {
+                    "accountId": "a1", "oldState": "e1", "newState": "e1",
+                    "notCreated": {"m0": {"type": "blobNotFound", "description": "gone"}}
+                }, "c0"]],
+                "sessionState": "s1"
+            }"#,
+        );
+
+        assert!(matches!(
+            &out.not_created["m0"],
+            JmapEmailImportItemError::Other { type_name, description }
+                if type_name == "blobNotFound" && description.as_deref() == Some("gone")
+        ));
+        assert_eq!(out.not_created["m0"].to_string(), "JMAP blobNotFound: gone");
+    }
+}
+
+mod identity_set {
+    use alloc::{collections::BTreeMap, vec};
+
+    use io_free::io::Io;
+    use io_http::coroutine::{Http, HttpOutput};
+    use io_jmap::{rfc8620::session::JmapSession, rfc8621::identity::set::*};
+    use secrecy::SecretString;
+    use serde_json::json;
+
+    use crate::scripted::*;
+
+    const IO: Io<Http> = Io::new();
+
+    fn make_session() -> JmapSession {
+        serde_json::from_value(json!({
+            "username": "", "accounts": {},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
+            "capabilities": {}, "apiUrl": "https://api.example.com/jmap/",
+            "downloadUrl": "", "uploadUrl": "", "eventSourceUrl": "", "state": ""
+        }))
+        .unwrap()
+    }
+
+    async fn set() -> Result<JmapIdentitySetOutput, JmapIdentitySetError> {
+        let create = JmapIdentityCreate {
+            name: "Alice".into(),
+            email: "alice@example.org".into(),
+            ..Default::default()
+        };
+        let args = JmapIdentitySetArgs {
+            create: BTreeMap::from([("c1".into(), create)]),
+            ..Default::default()
+        };
+
+        let session = make_session();
+        let auth = SecretString::from("Bearer test");
+        jmap_identity_set(IO, &session, &auth, args).await
+    }
+
+    fn run(reply: HttpOutput<'static>) -> Result<JmapIdentitySetOutput, JmapIdentitySetError> {
+        script(set(), vec![reply]).output
+    }
+
+    /// What Fastmail answers a create (RFC 8620 §5.3): the id and what it
+    /// set, `mayDelete`, the rest being the client's.
+    #[test]
+    fn a_created_identity_reads_from_its_create_and_the_answer() {
+        let body = br#"{"methodResponses":[["Identity/set",{"accountId":"a1","newState":"s2","created":{"c1":{"id":"I1","mayDelete":true}},"updated":{"I0":null}},"c0"]],"sessionState":"s2"}"#;
+
+        let out = run(ok(body)).unwrap();
+        let identity = &out.created["c1"];
+        assert_eq!(identity.id, "I1");
+        assert_eq!(identity.name, "Alice");
+        assert_eq!(identity.email, "alice@example.org");
+        assert!(identity.may_delete);
+        assert!(out.updated.contains_key("I0"));
+    }
+}
+
+mod vacation_response_set {
+    use alloc::{string::ToString, vec};
+
+    use io_free::io::Io;
+    use io_http::coroutine::Http;
+    use io_jmap::{rfc8620::session::JmapSession, rfc8621::vacation_response::set::*};
+    use secrecy::SecretString;
+
+    use crate::scripted::*;
+
+    const IO: Io<Http> = Io::new();
+
+    /// Fastmail answers `newState: null` to an update it applied, echoing
+    /// the properties it was sent as a partial object.
+    #[test]
+    fn a_null_new_state_reads_as_empty() {
+        let out = set(br#"{
+            "methodResponses": [["VacationResponse/set", {
+                "accountId": "a1", "oldState": null, "newState": null,
+                "updated": {"singleton": {"fromDate": null}}
+            }, "c0"]],
+            "sessionState": "s1"
+        }"#)
+        .expect("the update did not complete");
+
+        assert!(out.new_state.is_empty());
+        assert!(out.updated.is_none());
+    }
+
+    #[test]
+    fn a_refused_update_returns_an_error() {
+        let err = set(br#"{
+            "methodResponses": [["VacationResponse/set", {
+                "accountId": "a1", "oldState": "v1", "newState": "v1",
+                "updated": null,
+                "notUpdated": {"singleton": {
+                    "type": "invalidProperties", "properties": ["toDate"]
+                }}
+            }, "c0"]],
+            "sessionState": "s1"
+        }"#)
+        .expect_err("the refusal read as a success");
+
+        assert!(matches!(
+            &err,
+            JmapVacationResponseSetError::NotUpdated(
+                JmapVacationResponseSetItemError::InvalidProperties { properties, .. }
+            ) if properties == &["toDate"]
+        ));
+        assert_eq!(
+            err.to_string(),
+            "JMAP VacationResponse/set failed: JMAP invalidProperties [toDate]"
+        );
+    }
+
+    /// Runs one `VacationResponse/set` against the response `body`.
+    fn set(body: &[u8]) -> Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError> {
+        script(update(), vec![ok(body)]).output
+    }
+
+    async fn update() -> Result<JmapVacationResponseSetOutput, JmapVacationResponseSetError> {
+        let session: JmapSession = serde_json::from_value(serde_json::json!({
+            "username": "",
+            "accounts": {},
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": "a1" },
+            "capabilities": {},
+            "apiUrl": "https://api.example.com/jmap/",
+            "downloadUrl": "",
+            "uploadUrl": "",
+            "eventSourceUrl": "",
+            "state": "",
+        }))
+        .unwrap();
+        let patch = JmapVacationResponseUpdate {
+            is_enabled: Some(false),
+            ..Default::default()
+        };
+        let auth = SecretString::from("Bearer t");
+        jmap_vacation_response_set(IO, &session, &auth, patch).await
+    }
 }

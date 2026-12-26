@@ -1,99 +1,138 @@
-//! Generic JMAP `Foo/get` coroutine (RFC 8620 §5.1): wraps [`JmapSend`] with a
-//! single method-call batch and a typed response decoder.
+//! # Foo/get
+//!
+//! Generic JMAP `Foo/get` coroutine (RFC 8620 §5.1): [`jmap_get`] sends one
+//! method call and decodes its response as typed objects.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::sync::Arc;
 //!
+//! use io_free::{app, io::Io, run::Run};
+//! use io_http::coroutine::Http;
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::get::{JmapGet, JmapGetOptions},
+//!     client::{JmapClientState, JmapRun},
+//!     rfc8620::get::{JmapGetOptions, jmap_get},
 //! };
+//! use io_net_std::view::NetView;
 //! use secrecy::SecretString;
 //! use serde::Deserialize;
 //! use url::Url;
 //!
+//! app! {
+//!     net: io_net_std;
+//!     env: io_env_std;
+//! }
+//!
 //! #[derive(Deserialize)]
 //! struct Mailbox { id: String, name: String }
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let api_url: Url = "https://api.example.com/jmap/".parse().unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine = JmapGet::<Mailbox>::new(
+//! /// The application's configuration, sharing its net view.
+//! struct Config(Arc<NetView>);
+//!
+//! impl AsRef<Arc<NetView>> for Config {
+//!     fn as_ref(&self) -> &Arc<NetView> {
+//!         &self.0
+//!     }
+//! }
+//!
+//! let config = Config(Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth.clone());
+//! let session = app.jmap_session_get(&mut state, &url).unwrap();
+//!
+//! let get = jmap_get::<_, Mailbox>(
+//!     Io::<Http>::new(),
 //!     "a1".into(),
 //!     &auth,
-//!     &api_url,
+//!     &session.api_url,
 //!     "Mailbox/get",
 //!     vec!["urn:ietf:params:jmap:mail".into()],
 //!     JmapGetOptions::default(),
-//! )
-//! .unwrap();
-//! let mut arg = None;
+//! );
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let out = app.run(|io| state.run(io, get)).unwrap();
 //!
 //! println!("got {} items", out.list.len());
 //! ```
 
-use core::marker::PhantomData;
+use core::{error::Error, fmt};
 
 use alloc::{
+    boxed::Box,
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use thiserror::Error;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    jmap_try,
-    rfc8620::{error::JmapMethodError, request::JmapBatch, send::*},
+use crate::rfc8620::{
+    error::JmapMethodError,
+    request::JmapRequest,
+    send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
 };
 
 /// Failure causes during a JMAP `Foo/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapGetError {
     /// The response carried no method response.
-    #[error("missing response in method_responses")]
     MissingResponse,
     /// The inner send coroutine failed.
-    #[error("{0}")]
-    Send(#[from] JmapSendError),
+    Send(JmapSendError),
     /// The method arguments could not be serialized.
-    #[error("serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
+    SerializeArgs(serde_json::Error),
     /// The method response could not be parsed.
-    #[error("parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The server returned a method-level error.
-    #[error("{0}")]
-    Method(#[from] JmapMethodError),
+    Method(JmapMethodError),
 }
 
-/// Options for [`JmapGet::new`].
+impl fmt::Display for JmapGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingResponse => f.write_str("missing response in method_responses"),
+            Self::Send(..) => f.write_str("send request"),
+            Self::SerializeArgs(..) => f.write_str("serialize args"),
+            Self::ParseResponse(..) => f.write_str("parse response"),
+            Self::Method(..) => f.write_str("method call refused"),
+        }
+    }
+}
+
+impl Error for JmapGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSendError> for JmapGetError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapGetError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
+}
+
+jmap_call_error!(JmapGetError);
+
+/// Options for [`jmap_get`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapGetOptions {
     /// Restrict the fetch to these ids; `None` fetches all.
@@ -102,7 +141,7 @@ pub struct JmapGetOptions {
     pub properties: Option<Vec<String>>,
 }
 
-/// Successful terminal output of the [`JmapGet`] coroutine.
+/// Successful output of [`jmap_get`].
 #[derive(Clone, Debug)]
 pub struct JmapGetOutput<T> {
     /// The fetched objects.
@@ -111,8 +150,6 @@ pub struct JmapGetOutput<T> {
     pub not_found: Vec<String>,
     /// The server state the objects were fetched at.
     pub state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
 /// An object of a `Foo/get` `list` that did not deserialize.
@@ -124,88 +161,45 @@ pub struct JmapUnparsed {
     pub error: String,
 }
 
-/// Generic I/O-free coroutine for the JMAP `Foo/get` method (RFC 8620 §5.1).
-pub struct JmapGet<T> {
-    state: State,
-    _phantom: PhantomData<T>,
+/// Sends a single-call `Foo/get` and decodes its response (RFC 8620 §5.1).
+pub async fn jmap_get<V: Yields<HttpSend>, T: DeserializeOwned>(
+    io: Io<V>,
+    account_id: String,
+    http_auth: &SecretString,
+    api_url: &Url,
+    method: impl Into<String>,
+    capabilities: Vec<String>,
+    opts: JmapGetOptions,
+) -> Result<JmapGetOutput<T>, JmapGetError> {
+    let args = GetArgs {
+        account_id: &account_id,
+        ids: opts.ids.as_deref(),
+        properties: opts.properties.as_deref(),
+    };
+
+    let request =
+        jmap_request_one(method, capabilities, &args).map_err(JmapGetError::SerializeArgs)?;
+    jmap_get_send(io, http_auth, api_url, &request).await
 }
 
-impl<T: DeserializeOwned> JmapGet<T> {
-    /// Builds a single-call `Foo/get` batch and wraps it in [`JmapSend`].
-    pub fn new(
-        account_id: String,
-        http_auth: &SecretString,
-        api_url: &Url,
-        method: impl Into<String>,
-        capabilities: Vec<String>,
-        opts: JmapGetOptions,
-    ) -> Result<Self, JmapGetError> {
-        let args = serde_json::to_value(GetArgs {
-            account_id: &account_id,
-            ids: opts.ids.as_deref(),
-            properties: opts.properties.as_deref(),
-        })
-        .map_err(JmapGetError::SerializeArgs)?;
+/// Sends a pre-built `request` and decodes its first method response as a
+/// `Foo/get` one (advanced: lets callers compose custom batches and still
+/// benefit from the typed response decode).
+pub async fn jmap_get_send<V: Yields<HttpSend>, T: DeserializeOwned>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    api_url: &Url,
+    request: &JmapRequest,
+) -> Result<JmapGetOutput<T>, JmapGetError> {
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, api_url, request).await?;
+    let response: GetResponse<T> =
+        serde_json::from_str(args.get()).map_err(JmapGetError::ParseResponse)?;
 
-        let mut batch = JmapBatch::new();
-        batch.add(method, args);
-
-        let request = batch.into_request(capabilities);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-            _phantom: PhantomData,
-        })
-    }
-
-    /// Wraps a pre-built [`JmapSend`] (advanced: lets callers compose
-    /// custom batches and still benefit from the typed response decode).
-    pub fn from_send(send: JmapSend) -> Self {
-        Self {
-            state: State::Send(send),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<T: DeserializeOwned> JmapCoroutine for JmapGet<T> {
-    type Yield = JmapYield;
-    type Return = Result<JmapGetOutput<T>, JmapGetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(JmapGetError::MissingResponse));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<GetResponse<T>>(args.get()) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapGetOutput {
-                        list: r.list,
-                        not_found: r.not_found,
-                        state: r.state,
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(JmapGetError::ParseResponse(err))),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapGetOutput {
+        list: response.list,
+        not_found: response.not_found,
+        state: response.state,
+    })
 }
 
 #[derive(Serialize)]
@@ -270,147 +264,4 @@ pub(crate) fn split_unparsed<T>(items: Vec<JmapGetItem<T>>) -> (Vec<T>, Vec<Jmap
     }
 
     (parsed, unparsed)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{format, string::ToString, vec};
-
-    use crate::rfc8620::get::*;
-
-    #[derive(Debug, Deserialize, PartialEq)]
-    struct Probe {
-        id: String,
-    }
-
-    fn make_auth() -> SecretString {
-        SecretString::from("Bearer test")
-    }
-
-    fn make_url() -> Url {
-        "https://api.example.com/jmap/".parse().unwrap()
-    }
-
-    fn make_get() -> JmapGet<Probe> {
-        JmapGet::<Probe>::new(
-            "a1".to_string(),
-            &make_auth(),
-            &make_url(),
-            "Mailbox/get",
-            vec!["urn:ietf:params:jmap:mail".to_string()],
-            JmapGetOptions::default(),
-        )
-        .unwrap()
-    }
-
-    fn build_http_reply(status: u16, body: &[u8]) -> Vec<u8> {
-        let head = format!(
-            "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            status,
-            body.len()
-        );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body);
-        bytes
-    }
-
-    #[test]
-    fn success_returns_ok() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let body = br#"{
-            "methodResponses": [["Mailbox/get", {"list":[{"id":"m1"}],"notFound":[],"state":"s1"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = build_http_reply(200, body);
-        let out = expect_complete_ok(&mut cor, &reply);
-        assert_eq!(out.list, vec![Probe { id: "m1".into() }]);
-        assert_eq!(out.state, "s1");
-    }
-
-    #[test]
-    fn method_error_returns_method_error() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let body = br#"{
-            "methodResponses": [["error", {"type":"accountNotFound"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = build_http_reply(200, body);
-        let err = expect_complete_err(&mut cor, &reply);
-        assert!(matches!(err, JmapGetError::Method(_)));
-    }
-
-    #[test]
-    fn missing_response_returns_missing_response() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let body = br#"{"methodResponses": [], "sessionState": "s1"}"#;
-        let reply = build_http_reply(200, body);
-        let err = expect_complete_err(&mut cor, &reply);
-        assert!(matches!(err, JmapGetError::MissingResponse));
-    }
-
-    #[test]
-    fn parse_error_returns_parse_response() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let body = br#"{
-            "methodResponses": [["Mailbox/get", {"list":"nope"}, "c0"]],
-            "sessionState": "s1"
-        }"#;
-        let reply = build_http_reply(200, body);
-        let err = expect_complete_err(&mut cor, &reply);
-        assert!(matches!(err, JmapGetError::ParseResponse(_)));
-    }
-
-    #[test]
-    fn http_error_surfaces_as_send_error() {
-        let mut cor = make_get();
-        expect_wants_write(&mut cor, None);
-        expect_wants_read(&mut cor);
-
-        let reply = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
-        let err = expect_complete_err(&mut cor, reply);
-        assert!(matches!(
-            err,
-            JmapGetError::Send(JmapSendError::HttpStatus(401))
-        ));
-    }
-
-    fn expect_wants_write(cor: &mut JmapGet<Probe>, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut JmapGet<Probe>) {
-        match cor.resume(None) {
-            JmapCoroutineState::Yielded(JmapYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut JmapGet<Probe>, reply: &[u8]) -> JmapGetOutput<Probe> {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut JmapGet<Probe>, reply: &[u8]) -> JmapGetError {
-        match cor.resume(Some(reply)) {
-            JmapCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
 }

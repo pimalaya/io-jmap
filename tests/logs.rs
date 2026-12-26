@@ -1,24 +1,34 @@
+//! # Log tests
+//!
 //! Checks what the library logs of the URLs it requests.
 //!
 //! Alone in its test binary, the capturing logger being global.
 
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+mod scripted;
 
+use std::sync::Mutex;
+
+use io_free::io::Io;
+use io_http::coroutine::Http;
 use io_jmap::rfc8620::{
-    blob_download::JmapBlobDownload,
-    blob_upload::JmapBlobUpload,
+    blob_download::jmap_blob_download,
+    blob_upload::jmap_blob_upload,
     event_source::{
         JmapCloseAfter,
-        subscribe::{JmapEventSource, JmapEventSourceOptions},
+        subscribe::{JmapEventSourceOptions, jmap_event_source_open},
     },
     request::JmapBatch,
-    send::JmapSend,
+    send::jmap_send,
     session::JmapSession,
-    session_get::JmapSessionGet,
+    session_get::jmap_session_get,
 };
 use log::{LevelFilter, Log, Metadata, Record};
 use secrecy::SecretString;
 use url::Url;
+
+use crate::scripted::request;
+
+const IO: Io<Http> = Io::new();
 
 static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -59,25 +69,29 @@ fn logged_urls_carry_no_userinfo_nor_query() {
         "state": "",
     }))
     .unwrap();
+    let batch = JmapBatch::new().into_request(Vec::new());
+    let opts = JmapEventSourceOptions::default();
 
-    let _ = JmapSessionGet::new(&auth, &url);
-    let _ = JmapBlobDownload::new(&auth, &url);
-    let _ = JmapBlobUpload::new(&auth, &url, "text/plain", Vec::new());
-    let _ = JmapSend::new(&auth, &url, JmapBatch::new().into_request(Vec::new()));
-    let _ = JmapEventSource::new(
+    request(jmap_session_get(IO, &auth, &url));
+    request(jmap_blob_download(IO, &auth, &url, 1024));
+    request(jmap_blob_upload(IO, &auth, &url, "text/plain", Vec::new()));
+    request(jmap_send(IO, &auth, &url, &batch));
+    request(jmap_event_source_open(
+        IO,
         &session,
         &auth,
         &[],
         30,
         JmapCloseAfter::No,
-        Arc::new(AtomicBool::new(false)),
-        JmapEventSourceOptions::default(),
-    );
+        opts,
+    ));
 
     let records = RECORDS.lock().unwrap();
     let urls: Vec<_> = records
         .iter()
-        .filter(|record| record.contains("https://api.example.com/jmap/x"))
+        .filter(|record| {
+            record.contains("https://[REDACTED]@api.example.com/jmap/x?token=[REDACTED]")
+        })
         .collect();
 
     assert_eq!(urls.len(), 5, "{records:?}");

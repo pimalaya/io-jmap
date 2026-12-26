@@ -1,19 +1,42 @@
+//! # Session
+//!
 //! JMAP session object (RFC 8620 §2): the account map and capability set
 //! returned by the well-known session URL.
 
-use core::fmt::Write;
+use core::{
+    error::Error,
+    fmt::{self, Write},
+};
 
 use alloc::{collections::BTreeMap, string::String};
 
+use io_http::rfc3986::redact::HttpUrlLog;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thiserror::Error;
 use url::{ParseError, Url};
 
 use crate::rfc8620::{JMAP_CORE_CAPABILITY, JmapCoreCapability};
 
+/// The session names no primary account for a capability (RFC 8620 §2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JmapSessionAccountError(
+    /// The capability URN.
+    pub String,
+);
+
+impl fmt::Display for JmapSessionAccountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no primary account for the capability {}", self.0)
+    }
+}
+
+impl Error for JmapSessionAccountError {}
+
 /// The JMAP session object returned by the well-known URL (RFC 8620 §2).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Its `Debug` shows the four URLs without their userinfo, query and
+/// fragment, where a server may put a token.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JmapSession {
     /// The username associated with the credentials used to fetch the
@@ -90,13 +113,21 @@ impl JmapSession {
     }
 }
 
-/// The session names no primary account for a capability (RFC 8620 §2).
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-#[error("no primary account for the capability {0}")]
-pub struct JmapSessionAccountError(
-    /// The capability URN.
-    pub String,
-);
+impl fmt::Debug for JmapSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JmapSession")
+            .field("username", &self.username)
+            .field("accounts", &self.accounts)
+            .field("primary_accounts", &self.primary_accounts)
+            .field("capabilities", &self.capabilities)
+            .field("api_url", &HttpUrlLog(self.api_url.as_str()))
+            .field("download_url", &HttpUrlLog(&self.download_url))
+            .field("upload_url", &HttpUrlLog(&self.upload_url))
+            .field("event_source_url", &HttpUrlLog(&self.event_source_url))
+            .field("state", &self.state)
+            .finish()
+    }
+}
 
 /// One RFC 6570 template variable as a URL component: everything outside
 /// the RFC 3986 unreserved set percent-encoded, an id being opaque and
@@ -132,9 +163,10 @@ pub struct JmapAccountInfo {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use alloc::format;
 
-    use super::*;
+    use crate::rfc8620::session::*;
+    use serde_json::{Value, json};
 
     fn session(capabilities: Value) -> JmapSession {
         serde_json::from_value(json!({
@@ -204,5 +236,27 @@ mod tests {
             download.as_str(),
             "https://api.example.com/d/u42/a%2Fb%20c/message.eml?accept=message%2Frfc822"
         );
+    }
+
+    /// The URLs a server hands out may carry a token in their userinfo or
+    /// query, which the debug output of a session leaves out.
+    #[test]
+    fn debug_keeps_no_url_secret() {
+        let secret = "https://alice:hunter2@api.example.com/jmap/?token=s3cr3t";
+        let mut session = session(json!({}));
+        session.api_url = secret.parse().unwrap();
+        session.download_url = secret.into();
+        session.upload_url = secret.into();
+        session.event_source_url = secret.into();
+
+        let debug = format!("{session:?}");
+
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+
+        if cfg!(feature = "client") {
+            let shown = "https://[REDACTED]@api.example.com/jmap/?token=[REDACTED]";
+            assert!(debug.contains(shown), "{debug}");
+        }
     }
 }

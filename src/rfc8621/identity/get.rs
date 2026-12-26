@@ -1,66 +1,52 @@
-//! JMAP `Identity/get` coroutine (RFC 8621 §6.3): wraps the generic [`JmapGet`]
+//! # Identity/get
+//!
+//! JMAP `Identity/get` coroutine (RFC 8621 §6.3): the generic [`jmap_get`]
 //! with the Submission capability.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::identity::get::{JmapIdentityGet, JmapIdentityGetOptions},
+//!     client::{JmapClientState, JmapRun},
+//!     rfc8621::identity::get::JmapIdentityGetOptions,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapIdentityGet::new(&session, &auth, JmapIdentityGetOptions::default()).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let out = app
+//!     .jmap_identity_get(&mut state, JmapIdentityGetOptions::default())
+//!     .unwrap();
 //!
 //! println!("{} identities", out.identities.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         get::*,
@@ -72,24 +58,52 @@ use crate::{
 };
 
 /// Failure causes during a JMAP `Identity/get` flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapIdentityGetError {
     /// The session names no account to address the call to.
-    #[error("JMAP Identity/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
+    Account(JmapSessionAccountError),
     /// The inner generic get coroutine failed.
-    #[error("JMAP Identity/get failed: {0}")]
-    Get(#[from] JmapGetError),
+    Get(JmapGetError),
 }
 
-/// Options for [`JmapIdentityGet::new`].
+impl fmt::Display for JmapIdentityGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Identity/get failed"),
+            Self::Get(..) => f.write_str("JMAP Identity/get failed"),
+        }
+    }
+}
+
+impl Error for JmapIdentityGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapIdentityGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapIdentityGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
+}
+
+/// Options for [`jmap_identity_get`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapIdentityGetOptions {
     /// Restrict the fetch to these identity IDs; `None` fetches all.
     pub ids: Option<Vec<String>>,
 }
 
-/// Successful terminal output of [`JmapIdentityGet`].
+/// Successful output of [`jmap_identity_get`].
 #[derive(Clone, Debug)]
 pub struct JmapIdentityGetOutput {
     /// The fetched identities.
@@ -98,69 +112,43 @@ pub struct JmapIdentityGetOutput {
     pub not_found: Vec<String>,
     /// The new server state after the call.
     pub new_state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Identity/get` method.
-pub struct JmapIdentityGet {
-    state: State,
-}
+/// Fetches the sender identities (`Identity/get`).
+pub async fn jmap_identity_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    opts: JmapIdentityGetOptions,
+) -> Result<JmapIdentityGetOutput, JmapIdentityGetError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
 
-impl JmapIdentityGet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        opts: JmapIdentityGetOptions,
-    ) -> Result<Self, JmapIdentityGetError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let get = jmap_get(
+        io,
+        account_id,
+        http_auth,
+        &session.api_url,
+        "Identity/get",
+        vec![
+            JMAP_CORE_CAPABILITY.into(),
+            JMAP_MAIL_CAPABILITY.into(),
+            JMAP_SUBMISSION_CAPABILITY.into(),
+        ],
+        JmapGetOptions {
+            ids: opts.ids,
+            properties: None,
+        },
+    );
 
-        Ok(Self {
-            state: State::Get(JmapGet::new(
-                account_id,
-                http_auth,
-                api_url,
-                "Identity/get",
-                vec![
-                    JMAP_CORE_CAPABILITY.into(),
-                    JMAP_MAIL_CAPABILITY.into(),
-                    JMAP_SUBMISSION_CAPABILITY.into(),
-                ],
-                JmapGetOptions {
-                    ids: opts.ids,
-                    properties: None,
-                },
-            )?),
-        })
-    }
-}
+    let JmapGetOutput {
+        list,
+        not_found,
+        state,
+    } = get.await?;
 
-impl JmapCoroutine for JmapIdentityGet {
-    type Yield = JmapYield;
-    type Return = Result<JmapIdentityGetOutput, JmapIdentityGetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Get(get) => {
-                let JmapGetOutput {
-                    list,
-                    not_found,
-                    state,
-                    keep_alive,
-                } = jmap_try!(get, arg);
-                JmapCoroutineState::Complete(Ok(JmapIdentityGetOutput {
-                    identities: list,
-                    not_found,
-                    new_state: state,
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Get(JmapGet<JmapIdentity>),
+    Ok(JmapIdentityGetOutput {
+        identities: list,
+        not_found,
+        new_state: state,
+    })
 }

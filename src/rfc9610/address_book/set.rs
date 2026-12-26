@@ -1,77 +1,60 @@
-//! JMAP `AddressBook/set` coroutine (RFC 9610 §2.3): wraps the generic
-//! [`JmapSet`] with [`JmapAddressBookSetArgs`] (create/update/destroy plus
-//! the `onDestroyRemoveContents` and `onSuccessSetIsDefault` extra
-//! arguments) and decodes per-object [`JmapAddressBookSetItemError`]
-//! payloads.
+//! # AddressBook/set
+//!
+//! JMAP `AddressBook/set` coroutine (RFC 9610 §2.3): [`jmap_address_book_set`]
+//! sends [`JmapAddressBookSetArgs`] (create/update/destroy plus the
+//! `onDestroyRemoveContents` and `onSuccessSetIsDefault` extra arguments)
+//! through the generic [`jmap_set_send`] and decodes per-object
+//! [`JmapAddressBookSetItemError`] payloads.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc9610::address_book::set::{JmapAddressBookSet, JmapAddressBookSetArgs},
+//!     client::{JmapClientState, JmapRun},
+//!     rfc9610::address_book::set::JmapAddressBookSetArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapAddressBookSet::new(&session, &auth, JmapAddressBookSetArgs::default()).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let out = app
+//!     .jmap_address_book_set(&mut state, JmapAddressBookSetArgs::default())
+//!     .unwrap();
 //!
 //! println!("new state {}", out.new_state);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        error::{jmap_set_item_error, write_described, write_properties},
+        send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
     },
@@ -81,50 +64,47 @@ use crate::{
     },
 };
 
-/// Client-settable subset of [`JmapAddressBook`] for `AddressBook/set`
-/// create requests (RFC 9610 §2). Server-assigned fields are excluded.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapAddressBookCreate {
-    /// The user-visible address book name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the address book.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Principal id to rights map (RFC 9670).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<BTreeMap<String, JmapAddressBookRights>>,
+/// Failure causes during a JMAP `AddressBook/set` flow.
+#[derive(Debug)]
+pub enum JmapAddressBookSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed.
+    Set(JmapSetError),
 }
 
-/// Patch object for `AddressBook/set` update requests (RFC 8620 §5.3).
-///
-/// A `None` field is left unchanged; on a nullable property `Some(None)`
-/// clears it (`null`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapAddressBookUpdate {
-    /// The user-visible address book name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<Option<String>>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the address book.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<Option<BTreeMap<String, JmapAddressBookRights>>>,
+impl fmt::Display for JmapAddressBookSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP AddressBook/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP AddressBook/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP AddressBook/set failed"),
+        }
+    }
+}
+
+impl Error for JmapAddressBookSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapAddressBookSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapAddressBookSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
 }
 
 /// Per-object error returned in `AddressBook/set` responses (RFC 9610 §2.3).
@@ -205,21 +185,59 @@ impl fmt::Display for JmapAddressBookSetItemError {
     }
 }
 
-/// Failure causes during a JMAP `AddressBook/set` flow.
-#[derive(Debug, Error)]
-pub enum JmapAddressBookSetError {
-    /// The session names no account to address the call to.
-    #[error("JMAP AddressBook/set failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The inner send coroutine failed.
-    #[error("JMAP AddressBook/set failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP AddressBook/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The inner generic set coroutine failed.
-    #[error("JMAP AddressBook/set failed: {0}")]
-    Set(#[from] JmapSetError),
+jmap_set_item_error!(JmapAddressBookSetItemError {
+    AddressBookHasContents => "addressBookHasContents",
+    Forbidden => "forbidden",
+    NotFound => "notFound",
+    InvalidPatch => "invalidPatch",
+    WillDestroy => "willDestroy",
+    InvalidProperties => "invalidProperties",
+});
+
+/// Client-settable subset of [`JmapAddressBook`] for `AddressBook/set`
+/// create requests (RFC 9610 §2). Server-assigned fields are excluded.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapAddressBookCreate {
+    /// The user-visible address book name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the address book.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Principal id to rights map (RFC 9670).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<BTreeMap<String, JmapAddressBookRights>>,
+}
+
+/// Patch object for `AddressBook/set` update requests (RFC 8620 §5.3).
+///
+/// A `None` field is left unchanged; on a nullable property `Some(None)`
+/// clears it (`null`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapAddressBookUpdate {
+    /// The user-visible address book name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<String>>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the address book.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<Option<BTreeMap<String, JmapAddressBookRights>>>,
 }
 
 /// Arguments for an `AddressBook/set` request.
@@ -246,7 +264,7 @@ pub struct JmapAddressBookSetArgs {
     pub on_success_set_is_default: Option<String>,
 }
 
-/// Successful terminal output of [`JmapAddressBookSet`].
+/// Successful output of [`jmap_address_book_set`].
 #[derive(Clone, Debug)]
 pub struct JmapAddressBookSetOutput {
     /// The new server state after the call.
@@ -263,89 +281,52 @@ pub struct JmapAddressBookSetOutput {
     pub not_updated: BTreeMap<String, JmapAddressBookSetItemError>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, JmapAddressBookSetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `AddressBook/set` method.
-pub struct JmapAddressBookSet {
-    state: State,
-}
+/// Creates, updates and destroys address books (`AddressBook/set`).
+pub async fn jmap_address_book_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: JmapAddressBookSetArgs,
+) -> Result<JmapAddressBookSetOutput, JmapAddressBookSetError> {
+    let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_CONTACTS_CAPABILITY.into()];
+    let args = AddressBookSetRequest { account_id, args };
+    let request = jmap_request_one("AddressBook/set", using, &args)
+        .map_err(JmapAddressBookSetError::SerializeArgs)?;
 
-impl JmapAddressBookSet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: JmapAddressBookSetArgs,
-    ) -> Result<Self, JmapAddressBookSetError> {
-        let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let JmapSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created,
+        not_updated,
+        not_destroyed,
+    } = jmap_set_send(io, http_auth, &session.api_url, &request).await?;
 
-        let json_args = serde_json::to_value(AddressBookSetRequest { account_id, args })
-            .map_err(JmapAddressBookSetError::SerializeArgs)?;
+    let parse = |map: BTreeMap<String, serde_json::Value>| {
+        map.into_iter()
+            .map(|(k, v)| {
+                let e = serde_json::from_value(v).unwrap_or(JmapAddressBookSetItemError::Other {
+                    type_name: String::new(),
+                    description: None,
+                });
+                (k, e)
+            })
+            .collect()
+    };
 
-        let mut batch = JmapBatch::new();
-        batch.add("AddressBook/set", json_args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_CONTACTS_CAPABILITY.into(),
-        ]);
-
-        let send = JmapSend::new(http_auth, api_url, request)?;
-        Ok(Self {
-            state: State::Set(JmapSet::from_send(send)),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapAddressBookSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapAddressBookSetOutput, JmapAddressBookSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Set(set) => {
-                let JmapSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created,
-                    not_updated,
-                    not_destroyed,
-                    keep_alive,
-                } = jmap_try!(set, arg);
-                let parse = |map: BTreeMap<String, serde_json::Value>| {
-                    map.into_iter()
-                        .map(|(k, v)| {
-                            let e = serde_json::from_value(v).unwrap_or(
-                                JmapAddressBookSetItemError::Other {
-                                    type_name: String::new(),
-                                    description: None,
-                                },
-                            );
-                            (k, e)
-                        })
-                        .collect()
-                };
-                JmapCoroutineState::Complete(Ok(JmapAddressBookSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created: parse(not_created),
-                    not_updated: parse(not_updated),
-                    not_destroyed: parse(not_destroyed),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Set(JmapSet<JmapAddressBook>),
+    Ok(JmapAddressBookSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created: parse(not_created),
+        not_updated: parse(not_updated),
+        not_destroyed: parse(not_destroyed),
+    })
 }
 
 #[derive(Serialize)]
@@ -360,9 +341,8 @@ struct AddressBookSetRequest {
 mod tests {
     use alloc::string::ToString;
 
-    use serde_json::{from_value, json};
-
     use crate::rfc9610::address_book::set::{JmapAddressBookSetItemError, JmapAddressBookUpdate};
+    use serde_json::{from_value, json};
 
     #[test]
     fn update_clears_a_nullable_property() {

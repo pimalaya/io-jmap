@@ -1,153 +1,109 @@
-//! JMAP `Calendar/set` coroutine: wraps the generic [`JmapSet`] with
+//! # Calendar/set
+//!
+//! JMAP `Calendar/set` coroutine: [`jmap_calendar_set`] sends
 //! [`JmapCalendarSetArgs`] (create/update/destroy plus the
 //! `onDestroyRemoveEvents` and `onSuccessSetIsDefault` extra arguments)
-//! and decodes per-object [`JmapCalendarSetItemError`] payloads.
+//! through the generic [`jmap_set_send`] and decodes per-object
+//! [`JmapCalendarSetItemError`] payloads.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     calendars::calendar::set::{JmapCalendarSet, JmapCalendarSetArgs},
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
+//!     calendars::calendar::set::JmapCalendarSetArgs,
+//!     client::{JmapClientState, JmapRun},
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:calendars": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapCalendarSet::new(&session, &auth, JmapCalendarSetArgs::default()).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let args = JmapCalendarSetArgs::default();
+//! let out = app.jmap_calendar_set(&mut state, args).unwrap();
 //!
 //! println!("new state {}", out.new_state);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::{
     calendars::{
         JMAP_CALENDARS_CAPABILITY,
         calendar::{JmapCalendar, JmapCalendarAvailability, JmapCalendarRights},
     },
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        error::{jmap_set_item_error, write_described, write_properties},
+        send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
     },
 };
 
-/// Client-settable subset of [`JmapCalendar`] for `Calendar/set` create
-/// requests. Server-set fields are excluded.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapCalendarCreate {
-    /// The user-visible calendar name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Colour to display the calendar's events with, as a CSS colour.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the calendar.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Whether the calendar's events are displayed by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_visible: Option<bool>,
-    /// Which of the calendar's events count towards availability.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_in_availability: Option<JmapCalendarAvailability>,
-    /// IANA time zone id floating times are resolved against.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_zone: Option<String>,
-    /// Principal id to rights map (RFC 9670).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<BTreeMap<String, JmapCalendarRights>>,
+/// Failure causes during a JMAP `Calendar/set` flow.
+#[derive(Debug)]
+pub enum JmapCalendarSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed.
+    Set(JmapSetError),
 }
 
-/// Patch object for `Calendar/set` update requests (RFC 8620 §5.3).
-///
-/// A `None` field is left unchanged; on a nullable property `Some(None)`
-/// clears it (`null`).
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapCalendarUpdate {
-    /// The user-visible calendar name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional long-form description; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<Option<String>>,
-    /// CSS colour; `Some(None)` clears it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color: Option<Option<String>>,
-    /// Position hint for display ordering (lower first).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sort_order: Option<u32>,
-    /// Whether the user is subscribed to the calendar.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_subscribed: Option<bool>,
-    /// Whether the calendar's events are displayed by default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_visible: Option<bool>,
-    /// Which of the calendar's events count towards availability.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_in_availability: Option<JmapCalendarAvailability>,
-    /// IANA time zone id; `Some(None)` falls back to the account's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_zone: Option<Option<String>>,
-    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with: Option<Option<BTreeMap<String, JmapCalendarRights>>>,
+impl fmt::Display for JmapCalendarSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Calendar/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Calendar/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP Calendar/set failed"),
+        }
+    }
+}
+
+impl Error for JmapCalendarSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapCalendarSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
+    }
 }
 
 /// Per-object error returned in `Calendar/set` responses.
@@ -227,21 +183,83 @@ impl fmt::Display for JmapCalendarSetItemError {
     }
 }
 
-/// Failure causes during a JMAP `Calendar/set` flow.
-#[derive(Debug, Error)]
-pub enum JmapCalendarSetError {
-    /// The session names no account to address the call to.
-    #[error("JMAP Calendar/set failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The inner send coroutine failed.
-    #[error("JMAP Calendar/set failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP Calendar/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The inner generic set coroutine failed.
-    #[error("JMAP Calendar/set failed: {0}")]
-    Set(#[from] JmapSetError),
+jmap_set_item_error!(JmapCalendarSetItemError {
+    CalendarHasEvent => "calendarHasEvent",
+    Forbidden => "forbidden",
+    NotFound => "notFound",
+    InvalidPatch => "invalidPatch",
+    WillDestroy => "willDestroy",
+    InvalidProperties => "invalidProperties",
+});
+
+/// Client-settable subset of [`JmapCalendar`] for `Calendar/set` create
+/// requests. Server-set fields are excluded.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapCalendarCreate {
+    /// The user-visible calendar name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Colour to display the calendar's events with, as a CSS colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the calendar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Whether the calendar's events are displayed by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_visible: Option<bool>,
+    /// Which of the calendar's events count towards availability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_in_availability: Option<JmapCalendarAvailability>,
+    /// IANA time zone id floating times are resolved against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    /// Principal id to rights map (RFC 9670).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<BTreeMap<String, JmapCalendarRights>>,
+}
+
+/// Patch object for `Calendar/set` update requests (RFC 8620 §5.3).
+///
+/// A `None` field is left unchanged; on a nullable property `Some(None)`
+/// clears it (`null`).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapCalendarUpdate {
+    /// The user-visible calendar name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional long-form description; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<String>>,
+    /// CSS colour; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Option<String>>,
+    /// Position hint for display ordering (lower first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    /// Whether the user is subscribed to the calendar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_subscribed: Option<bool>,
+    /// Whether the calendar's events are displayed by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_visible: Option<bool>,
+    /// Which of the calendar's events count towards availability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_in_availability: Option<JmapCalendarAvailability>,
+    /// IANA time zone id; `Some(None)` falls back to the account's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<Option<String>>,
+    /// Principal id to rights map (RFC 9670); `Some(None)` unshares it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_with: Option<Option<BTreeMap<String, JmapCalendarRights>>>,
 }
 
 /// Arguments for a `Calendar/set` request.
@@ -267,7 +285,7 @@ pub struct JmapCalendarSetArgs {
     pub on_success_set_is_default: Option<String>,
 }
 
-/// Successful terminal output of [`JmapCalendarSet`].
+/// Successful output of [`jmap_calendar_set`].
 #[derive(Clone, Debug)]
 pub struct JmapCalendarSetOutput {
     /// The new server state after the call.
@@ -284,89 +302,55 @@ pub struct JmapCalendarSetOutput {
     pub not_updated: BTreeMap<String, JmapCalendarSetItemError>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, JmapCalendarSetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Calendar/set` method.
-pub struct JmapCalendarSet {
-    state: State,
-}
+/// Creates, updates and destroys calendars (`Calendar/set`).
+pub async fn jmap_calendar_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: JmapCalendarSetArgs,
+) -> Result<JmapCalendarSetOutput, JmapCalendarSetError> {
+    let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
+    let using = vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_CALENDARS_CAPABILITY.into(),
+    ];
+    let args = CalendarSetRequest { account_id, args };
+    let request = jmap_request_one("Calendar/set", using, &args)
+        .map_err(JmapCalendarSetError::SerializeArgs)?;
 
-impl JmapCalendarSet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: JmapCalendarSetArgs,
-    ) -> Result<Self, JmapCalendarSetError> {
-        let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let JmapSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created,
+        not_updated,
+        not_destroyed,
+    } = jmap_set_send(io, http_auth, &session.api_url, &request).await?;
 
-        let json_args = serde_json::to_value(CalendarSetRequest { account_id, args })
-            .map_err(JmapCalendarSetError::SerializeArgs)?;
+    let parse = |map: BTreeMap<String, serde_json::Value>| {
+        map.into_iter()
+            .map(|(k, v)| {
+                let e = serde_json::from_value(v).unwrap_or(JmapCalendarSetItemError::Other {
+                    type_name: String::new(),
+                    description: None,
+                });
+                (k, e)
+            })
+            .collect()
+    };
 
-        let mut batch = JmapBatch::new();
-        batch.add("Calendar/set", json_args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_CALENDARS_CAPABILITY.into(),
-        ]);
-
-        let send = JmapSend::new(http_auth, api_url, request)?;
-        Ok(Self {
-            state: State::Set(JmapSet::from_send(send)),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapCalendarSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapCalendarSetOutput, JmapCalendarSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Set(set) => {
-                let JmapSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created,
-                    not_updated,
-                    not_destroyed,
-                    keep_alive,
-                } = jmap_try!(set, arg);
-                let parse = |map: BTreeMap<String, serde_json::Value>| {
-                    map.into_iter()
-                        .map(|(k, v)| {
-                            let e = serde_json::from_value(v).unwrap_or(
-                                JmapCalendarSetItemError::Other {
-                                    type_name: String::new(),
-                                    description: None,
-                                },
-                            );
-                            (k, e)
-                        })
-                        .collect()
-                };
-                JmapCoroutineState::Complete(Ok(JmapCalendarSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created: parse(not_created),
-                    not_updated: parse(not_updated),
-                    not_destroyed: parse(not_destroyed),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Set(JmapSet<JmapCalendar>),
+    Ok(JmapCalendarSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created: parse(not_created),
+        not_updated: parse(not_updated),
+        not_destroyed: parse(not_destroyed),
+    })
 }
 
 #[derive(Serialize)]
@@ -381,9 +365,8 @@ struct CalendarSetRequest {
 mod tests {
     use alloc::string::ToString;
 
-    use serde_json::{from_value, json};
-
     use crate::calendars::calendar::set::{JmapCalendarSetItemError, JmapCalendarUpdate};
+    use serde_json::{from_value, json};
 
     #[test]
     fn update_clears_a_nullable_property() {

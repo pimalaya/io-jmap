@@ -1,3 +1,5 @@
+//! # Fastmail tests
+//!
 //! End-to-end JMAP tests against Fastmail.
 //!
 //! These tests require a Fastmail account and an app password:

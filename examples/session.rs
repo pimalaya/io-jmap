@@ -1,8 +1,10 @@
-//! Resolve a JMAP session via the std-blocking [`JmapClientStd`].
+//! # Session example
 //!
-//! Requires one of the TLS feature flags (`rustls-ring`, `rustls-aws` or
-//! `native-tls`) so the client can open `https://` URLs end-to-end via
-//! [`pimalaya_stream`].
+//! Resolve a JMAP session through `JmapRun::jmap_session_get`, on a
+//! catalogue over the net module of io-net-std.
+//!
+//! The example takes its TLS provider from the dev-dependency on
+//! io-net-std (`rustls-ring`): an application picks its own there.
 //!
 //! # Usage
 //!
@@ -12,11 +14,28 @@
 //!   cargo run --example session
 //! ```
 
-use std::env;
+use std::{env, sync::Arc};
 
-use io_jmap::client::JmapClientStd;
+use io_free::app;
+use io_jmap::client::{JmapClientState, JmapRun};
+use io_net_std::view::NetView;
 use secrecy::SecretString;
 use url::Url;
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
 
 fn main() {
     env_logger::init();
@@ -28,8 +47,10 @@ fn main() {
 
     let http_auth = SecretString::from(env::var("JMAP_TOKEN").expect("JMAP_TOKEN env var"));
 
-    let mut client = JmapClientStd::connect(&url, http_auth, Default::default()).unwrap();
-    let session = client.session_get(&url).unwrap();
+    let config = Config(Arc::new(NetView::default()));
+    let mut app = App::new(&config);
+    let mut state = JmapClientState::new(http_auth);
+    let session = app.jmap_session_get(&mut state, &url).unwrap();
 
     println!("username: {}", session.username);
     println!("api url:  {}", session.api_url);

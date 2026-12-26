@@ -1,3 +1,5 @@
+//! # Allocation tests
+//!
 //! Counts what decoding a method response allocates.
 //!
 //! Alone in its test binary, the counting allocator being global. The
@@ -7,14 +9,28 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     fmt::Write,
+    pin::pin,
 };
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
+use io_http::{
+    coroutine::{Http, HttpOutput, HttpYield},
+    rfc9110::{response::HttpResponse, status::HttpStatusCode},
+};
 use io_jmap::{
-    coroutine::*,
     rfc8620::session::JmapSession,
-    rfc8621::email::get::{JmapEmailGet, JmapEmailGetOptions},
+    rfc8621::email::get::{JmapEmailGetOptions, jmap_email_get},
 };
 use secrecy::SecretString;
+
+const EMAILS: usize = 1000;
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -42,14 +58,9 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-const EMAILS: usize = 1000;
-
-/// One `Email/get` response of [`EMAILS`] emails, each with an id and 20
-/// properties the library does not model.
-fn reply() -> Vec<u8> {
+/// The body of one `Email/get` response of [`EMAILS`] emails, each with an
+/// id and 20 properties the library does not model.
+fn body() -> Vec<u8> {
     let mut list = String::new();
 
     for email in 0..EMAILS {
@@ -67,11 +78,7 @@ fn reply() -> Vec<u8> {
         r#"{{"methodResponses":[["Email/get",{{"accountId":"a1","state":"s1","list":[{list}],"notFound":[]}},"c0"]],"sessionState":"s1"}}"#
     );
 
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
+    body.into_bytes()
 }
 
 #[test]
@@ -92,31 +99,42 @@ fn unmodelled_properties_cost_no_allocation() {
     .unwrap();
     let auth = SecretString::from("Bearer t");
     let opts = JmapEmailGetOptions::default();
-    let mut coroutine = JmapEmailGet::new(&session, &auth, Vec::new(), opts).unwrap();
-    let reply = reply();
+    let get = pin!(jmap_email_get(
+        Io::<Http>::new(),
+        &session,
+        &auth,
+        Vec::new(),
+        opts
+    ));
+    let mut pump = Pump::<Http, _, _>::new(get, ReadBufferNone::default());
 
-    assert!(matches!(
-        coroutine.resume(None),
-        JmapCoroutineState::Yielded(JmapYield::WantsWrite(_))
-    ));
-    assert!(matches!(
-        coroutine.resume(None),
-        JmapCoroutineState::Yielded(JmapYield::WantsRead)
-    ));
+    let PumpState::Yielded {
+        request: HttpYield::Send(_),
+        answer,
+    } = pump.resume()
+    else {
+        panic!("expected the Email/get request");
+    };
+
+    let response = HttpResponse {
+        status: HttpStatusCode(200),
+        version: "HTTP/1.1".into(),
+        headers: Vec::new(),
+        body: body(),
+    };
 
     let before = ALLOCATIONS.get();
-    let state = coroutine.resume(Some(&reply));
+    answer.reply(HttpOutput::Send(Ok(response)));
+    let state = pump.resume();
     let allocations = ALLOCATIONS.get() - before;
 
-    let JmapCoroutineState::Complete(Ok(out)) = state else {
+    let PumpState::Complete(Ok(out)) = state else {
         panic!("the response did not decode");
     };
     assert_eq!(out.emails.len(), EMAILS);
 
-    // NOTE: one string per email id, plus the buffers; a JSON tree of the
-    // response costs more than 40 allocations per email.
     assert!(
         allocations < 2 * EMAILS,
-        "{allocations} allocations for {EMAILS} emails"
+        "{allocations} allocations for {EMAILS} emails: one string per email id, plus the buffers, where a JSON tree costs more than 40 per email"
     );
 }

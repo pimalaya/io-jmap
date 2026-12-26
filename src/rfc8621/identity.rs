@@ -1,3 +1,5 @@
+//! # Identities
+//!
 //! JMAP for Mail: Identity (RFC 8621 §6).
 
 use alloc::{string::String, vec::Vec};

@@ -1,7 +1,10 @@
+//! # CalendarEvent/set
+//!
 //! JMAP `CalendarEvent/set` coroutine (draft-ietf-jmap-calendars-27):
 //! builds its own method call, `sendSchedulingMessages` being an argument
-//! the generic [`JmapSet`] has no notion of, then decodes the response
-//! through it, the per-object errors as [`JmapCalendarEventSetItemError`].
+//! the generic [`jmap_set`] has no notion of, then decodes the response
+//! through [`jmap_set_send`], the per-object errors as
+//! [`JmapCalendarEventSetItemError`].
 //!
 //! An update is a PatchObject (RFC 8620 §5.3), so a full replacement is a
 //! patch naming every top-level property, `null` for those to remove. A
@@ -12,130 +15,109 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     collections::BTreeMap,
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     calendars::calendar_event::set::{JmapCalendarEventPatch, JmapCalendarEventSet, JmapCalendarEventSetArgs},
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
+//!     calendars::calendar_event::set::{
+//!         JmapCalendarEventPatch, JmapCalendarEventSetArgs,
+//!     },
+//!     client::{JmapClientState, JmapRun},
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:calendars": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let patch = JmapCalendarEventPatch(BTreeMap::from([("title".into(), "Standup".into())]));
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let title = ("title".into(), "Standup".into());
+//! let patch = JmapCalendarEventPatch(BTreeMap::from([title]));
 //! let args = JmapCalendarEventSetArgs {
 //!     if_in_state: Some("s1".into()),
 //!     update: Some(BTreeMap::from([("e1".into(), patch)])),
 //!     ..Default::default()
 //! };
-//! let mut coroutine = JmapCalendarEventSet::new(&session, &auth, args).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! let out = app.jmap_calendar_event_set(&mut state, args).unwrap();
 //!
 //! println!("new state {}", out.new_state);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use thiserror::Error;
 
 use crate::{
     calendars::{JMAP_CALENDARS_CAPABILITY, calendar_event::JmapCalendarEvent},
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        error::{jmap_set_item_error, write_described, write_properties},
+        send::jmap_request_one,
         session::{JmapSession, JmapSessionAccountError},
         set::*,
     },
 };
 
-/// Patch object for `CalendarEvent/set` update requests (RFC 8620 §5.3):
-/// JSON pointer paths mapped to their new values; a `null` value removes
-/// the pointed property.
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(transparent)]
-pub struct JmapCalendarEventPatch(pub BTreeMap<String, serde_json::Value>);
+/// Failure causes during a JMAP `CalendarEvent/set` flow.
+#[derive(Debug)]
+pub enum JmapCalendarEventSetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The inner generic set coroutine failed, a `stateMismatch` among
+    /// its method errors.
+    Set(JmapSetError),
+}
 
-impl JmapCalendarEventPatch {
-    /// The patch from the JSCalendar members of `base` to those of `staged`,
-    /// never nulling `uid`.
-    ///
-    /// Each top-level member differing goes whole, a removed one as a null.
-    /// `recurrenceOverrides` goes per recurrence id, each override whole, an
-    /// inner null being a removal (the draft's patching section).
-    pub fn diff(staged: &Map<String, Value>, base: &Map<String, Value>) -> Self {
-        const OVERRIDES: &str = "recurrenceOverrides";
-        let mut patch = BTreeMap::new();
-
-        for (key, value) in staged {
-            if base.get(key) == Some(value) {
-                continue;
-            }
-            if key == OVERRIDES
-                && let (Value::Object(overrides), Some(Value::Object(held))) =
-                    (value, base.get(key))
-            {
-                for (id, over) in overrides {
-                    if held.get(id) != Some(over) {
-                        patch.insert(format!("{OVERRIDES}/{}", pointer(id)), over.clone());
-                    }
-                }
-                for id in held.keys().filter(|id| !overrides.contains_key(*id)) {
-                    patch.insert(format!("{OVERRIDES}/{}", pointer(id)), Value::Null);
-                }
-                continue;
-            }
-            patch.insert(key.clone(), value.clone());
+impl fmt::Display for JmapCalendarEventSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP CalendarEvent/set failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP CalendarEvent/set failed: serialize args"),
+            Self::Set(..) => f.write_str("JMAP CalendarEvent/set failed"),
         }
+    }
+}
 
-        for key in base.keys() {
-            if !staged.contains_key(key) && key != "uid" {
-                patch.insert(key.clone(), Value::Null);
-            }
+impl Error for JmapCalendarEventSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::Set(err) => Some(err),
         }
+    }
+}
 
-        Self(patch)
+impl From<JmapSessionAccountError> for JmapCalendarEventSetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSetError> for JmapCalendarEventSetError {
+    fn from(err: JmapSetError) -> Self {
+        Self::Set(err)
     }
 }
 
@@ -246,22 +228,76 @@ impl fmt::Display for JmapCalendarEventSetItemError {
     }
 }
 
-/// Failure causes during a JMAP `CalendarEvent/set` flow.
-#[derive(Debug, Error)]
-pub enum JmapCalendarEventSetError {
-    /// The session names no account to address the call to.
-    #[error("JMAP CalendarEvent/set failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The inner send coroutine failed.
-    #[error("JMAP CalendarEvent/set failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP CalendarEvent/set failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The inner generic set coroutine failed, a `stateMismatch` among
-    /// its method errors.
-    #[error("JMAP CalendarEvent/set failed: {0}")]
-    Set(#[from] JmapSetError),
+jmap_set_item_error!(JmapCalendarEventSetItemError {
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    TooLarge => "tooLarge",
+    RateLimit => "rateLimit",
+    NotFound => "notFound",
+    InvalidPatch => "invalidPatch",
+    WillDestroy => "willDestroy",
+    InvalidProperties => "invalidProperties",
+    Singleton => "singleton",
+    NoSupportedScheduleMethods => "noSupportedScheduleMethods",
+});
+
+/// Patch object for `CalendarEvent/set` update requests (RFC 8620 §5.3):
+/// JSON pointer paths mapped to their new values; a `null` value removes
+/// the pointed property.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(transparent)]
+pub struct JmapCalendarEventPatch(pub BTreeMap<String, serde_json::Value>);
+
+impl JmapCalendarEventPatch {
+    /// The patch from the JSCalendar members of `base` to those of `staged`,
+    /// never nulling `uid`.
+    ///
+    /// Each top-level member differing goes whole, a removed one as a null.
+    /// `recurrenceOverrides` goes per recurrence id, each override whole, an
+    /// inner null being a removal (the draft's patching section). An override
+    /// naming its recurrence id as its `start` does not differ from one naming
+    /// no `start`, which means the same (RFC 8984 4.3.5).
+    pub fn diff(staged: &Map<String, Value>, base: &Map<String, Value>) -> Self {
+        const OVERRIDES: &str = "recurrenceOverrides";
+        let mut patch = BTreeMap::new();
+
+        for (key, value) in staged {
+            if base.get(key) == Some(value) {
+                continue;
+            }
+            if key == OVERRIDES
+                && let (Value::Object(overrides), Some(Value::Object(held))) =
+                    (value, base.get(key))
+            {
+                for (id, over) in overrides {
+                    let same = |held: &Value| held == over || bare(id, held) == bare(id, over);
+                    if !held.get(id).is_some_and(same) {
+                        patch.insert(format!("{OVERRIDES}/{}", pointer(id)), over.clone());
+                    }
+                }
+                for id in held.keys().filter(|id| !overrides.contains_key(*id)) {
+                    patch.insert(format!("{OVERRIDES}/{}", pointer(id)), Value::Null);
+                }
+                continue;
+            }
+            patch.insert(key.clone(), value.clone());
+        }
+
+        for key in base.keys() {
+            if !staged.contains_key(key) && key != "uid" {
+                patch.insert(key.clone(), Value::Null);
+            }
+        }
+
+        Self(patch)
+    }
+}
+
+/// The members of an override but the `start` its recurrence id gives.
+fn bare<'a>(id: &str, over: &'a Value) -> Option<Vec<(&'a String, &'a Value)>> {
+    let given = |(key, value): &(&String, &Value)| *key == "start" && value.as_str() == Some(id);
+    let members = over.as_object()?.iter();
+    Some(members.filter(|member| !given(member)).collect())
 }
 
 /// Arguments for a `CalendarEvent/set` request.
@@ -292,7 +328,7 @@ pub struct JmapCalendarEventSetArgs {
     pub send_scheduling_messages: bool,
 }
 
-/// Successful terminal output of [`JmapCalendarEventSet`].
+/// Successful output of [`jmap_calendar_event_set`].
 #[derive(Clone, Debug)]
 pub struct JmapCalendarEventSetOutput {
     /// The new server state after the call; empty when the server named
@@ -312,89 +348,55 @@ pub struct JmapCalendarEventSetOutput {
     pub not_updated: BTreeMap<String, JmapCalendarEventSetItemError>,
     /// The failed destroys, keyed by id.
     pub not_destroyed: BTreeMap<String, JmapCalendarEventSetItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `CalendarEvent/set` method.
-pub struct JmapCalendarEventSet {
-    state: State,
-}
+/// Creates, updates and destroys calendar events (`CalendarEvent/set`).
+pub async fn jmap_calendar_event_set<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    args: JmapCalendarEventSetArgs,
+) -> Result<JmapCalendarEventSetOutput, JmapCalendarEventSetError> {
+    let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
+    let using = vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_CALENDARS_CAPABILITY.into(),
+    ];
+    let args = CalendarEventSetRequest { account_id, args };
+    let request = jmap_request_one("CalendarEvent/set", using, &args)
+        .map_err(JmapCalendarEventSetError::SerializeArgs)?;
 
-impl JmapCalendarEventSet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        args: JmapCalendarEventSetArgs,
-    ) -> Result<Self, JmapCalendarEventSetError> {
-        let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let JmapSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created,
+        not_updated,
+        not_destroyed,
+    } = jmap_set_send(io, http_auth, &session.api_url, &request).await?;
 
-        let json_args = serde_json::to_value(CalendarEventSetRequest { account_id, args })
-            .map_err(JmapCalendarEventSetError::SerializeArgs)?;
+    let parse = |map: BTreeMap<String, serde_json::Value>| {
+        map.into_iter()
+            .map(|(k, v)| {
+                let e = serde_json::from_value(v).unwrap_or(JmapCalendarEventSetItemError::Other {
+                    type_name: String::new(),
+                    description: None,
+                });
+                (k, e)
+            })
+            .collect()
+    };
 
-        let mut batch = JmapBatch::new();
-        batch.add("CalendarEvent/set", json_args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_CALENDARS_CAPABILITY.into(),
-        ]);
-
-        let send = JmapSend::new(http_auth, api_url, request)?;
-        Ok(Self {
-            state: State::Set(JmapSet::from_send(send)),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapCalendarEventSet {
-    type Yield = JmapYield;
-    type Return = Result<JmapCalendarEventSetOutput, JmapCalendarEventSetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Set(set) => {
-                let JmapSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created,
-                    not_updated,
-                    not_destroyed,
-                    keep_alive,
-                } = jmap_try!(set, arg);
-                let parse = |map: BTreeMap<String, serde_json::Value>| {
-                    map.into_iter()
-                        .map(|(k, v)| {
-                            let e = serde_json::from_value(v).unwrap_or(
-                                JmapCalendarEventSetItemError::Other {
-                                    type_name: String::new(),
-                                    description: None,
-                                },
-                            );
-                            (k, e)
-                        })
-                        .collect()
-                };
-                JmapCoroutineState::Complete(Ok(JmapCalendarEventSetOutput {
-                    new_state,
-                    created,
-                    updated,
-                    destroyed,
-                    not_created: parse(not_created),
-                    not_updated: parse(not_updated),
-                    not_destroyed: parse(not_destroyed),
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Set(JmapSet<JmapCalendarEvent>),
+    Ok(JmapCalendarEventSetOutput {
+        new_state,
+        created,
+        updated,
+        destroyed,
+        not_created: parse(not_created),
+        not_updated: parse(not_updated),
+        not_destroyed: parse(not_destroyed),
+    })
 }
 
 #[derive(Serialize)]
@@ -413,9 +415,8 @@ fn is_false(b: &bool) -> bool {
 mod tests {
     use alloc::string::String;
 
-    use serde_json::{Map, Value, json};
-
     use crate::calendars::calendar_event::set::JmapCalendarEventPatch;
+    use serde_json::{Map, Value, json};
 
     fn object(value: Value) -> Map<String, Value> {
         match value {
@@ -496,6 +497,20 @@ mod tests {
                 "recurrenceOverrides/a~1b~0c": null,
             })
         );
+    }
+
+    #[test]
+    fn a_start_the_recurrence_id_gives_is_no_change() {
+        let at = "2026-10-08T09:00:00";
+        let event = |over: Value| object(json!({ "recurrenceOverrides": { at: over } }));
+        let bare = event(json!({ "title": "Moved" }));
+        let named = event(json!({ "start": at, "title": "Moved" }));
+        let moved = event(json!({ "start": "2026-10-08T10:00:00", "title": "Moved" }));
+
+        assert!(JmapCalendarEventPatch::diff(&named, &bare).0.is_empty());
+        assert!(JmapCalendarEventPatch::diff(&bare, &named).0.is_empty());
+        assert_eq!(1, JmapCalendarEventPatch::diff(&moved, &bare).0.len());
+        assert_eq!(1, JmapCalendarEventPatch::diff(&bare, &moved).0.len());
     }
 
     #[test]

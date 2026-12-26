@@ -1,3 +1,5 @@
+//! # Mailboxes
+//!
 //! JMAP for Mail: Mailbox (RFC 8621 §2).
 
 use core::fmt;

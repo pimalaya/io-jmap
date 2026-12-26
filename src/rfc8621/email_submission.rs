@@ -1,3 +1,5 @@
+//! # Email submissions
+//!
 //! JMAP for Mail: EmailSubmission (RFC 8621 §7).
 
 use core::fmt;
@@ -6,7 +8,7 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use serde::{Deserialize, Serialize};
 
-use crate::rfc8620::error::{write_described, write_properties};
+use crate::rfc8620::error::{jmap_set_item_error, write_described, write_properties};
 
 #[cfg(feature = "client")]
 pub mod cancel;
@@ -15,10 +17,195 @@ pub mod get;
 #[cfg(feature = "client")]
 pub mod query;
 #[cfg(feature = "client")]
+pub mod send;
+#[cfg(feature = "client")]
 pub mod set;
 
 /// JMAP for Mail Submission capability (RFC 8621 §7).
 pub const JMAP_SUBMISSION_CAPABILITY: &str = "urn:ietf:params:jmap:submission";
+
+/// Per-object error returned in `EmailSubmission/set` responses
+/// (RFC 8621 §7.5); shared by the create (`set`) and cancel flows.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum JmapEmailSubmissionSetItemError {
+    /// The message had too many recipients (RFC 8621 §7.5).
+    TooManyRecipients {
+        /// Optional human-readable detail.
+        description: Option<String>,
+        /// The most recipients the server accepts.
+        #[serde(default, rename = "maxRecipients")]
+        max_recipients: Option<u64>,
+    },
+    /// The message had no recipients (RFC 8621 §7.5).
+    NoRecipients {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// One or more recipient addresses were invalid (RFC 8621 §7.5).
+    InvalidRecipients {
+        /// Optional human-readable detail.
+        description: Option<String>,
+        /// The recipient addresses the server refused.
+        #[serde(default, rename = "invalidRecipients")]
+        invalid_recipients: Vec<String>,
+    },
+    /// The From address is not permitted for this identity (RFC 8621 §7.5).
+    ForbiddenFrom {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// The MAIL FROM address is not permitted (RFC 8621 §7.5).
+    ForbiddenMailFrom {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// This user is not permitted to send email (RFC 8621 §7.5).
+    ForbiddenToSend {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// The submission cannot be unsent (RFC 8621 §7.5).
+    #[serde(alias = "cannotUnsend")]
+    CannotUnsendMessage {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// The email object was not a valid message (RFC 8621 §7.5).
+    InvalidEmail {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// The email is larger than the server sends (RFC 8621 §7.5).
+    TooLarge {
+        /// Optional human-readable detail.
+        description: Option<String>,
+        /// The largest email the server sends, in octets.
+        #[serde(default, rename = "maxSize")]
+        max_size: Option<u64>,
+    },
+    /// Standard set error (RFC 8620 §5.3): the submission is not allowed.
+    Forbidden {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): the submission would exceed a
+    /// quota.
+    OverQuota {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): too many submissions lately,
+    /// to try again later.
+    RateLimit {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): target id not found.
+    NotFound {
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+    /// Standard set error (RFC 8620 §5.3): one or more properties were invalid.
+    InvalidProperties {
+        /// Optional human-readable detail.
+        description: Option<String>,
+        /// The invalid property names.
+        #[serde(default)]
+        properties: Vec<String>,
+    },
+    /// A set error type this library does not model, kept as the server
+    /// named it.
+    #[serde(untagged)]
+    Other {
+        /// The error type, empty when the server named none.
+        #[serde(rename = "type")]
+        type_name: String,
+        /// Optional human-readable detail.
+        description: Option<String>,
+    },
+}
+
+jmap_set_item_error!(JmapEmailSubmissionSetItemError {
+    TooManyRecipients => "tooManyRecipients",
+    NoRecipients => "noRecipients",
+    InvalidRecipients => "invalidRecipients",
+    ForbiddenMailFrom => "forbiddenMailFrom",
+    ForbiddenFrom => "forbiddenFrom",
+    ForbiddenToSend => "forbiddenToSend",
+    CannotUnsendMessage => "cannotUnsendMessage",
+    InvalidEmail => "invalidEmail",
+    TooLarge => "tooLarge",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    RateLimit => "rateLimit",
+    NotFound => "notFound",
+    InvalidProperties => "invalidProperties",
+});
+
+impl fmt::Display for JmapEmailSubmissionSetItemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyRecipients {
+                description,
+                max_recipients,
+            } => {
+                write_described(f, "tooManyRecipients", description)?;
+                match max_recipients {
+                    Some(max) => write!(f, " (at most {max} recipients)"),
+                    None => Ok(()),
+                }
+            }
+            Self::NoRecipients { description } => write_described(f, "noRecipients", description),
+            Self::InvalidRecipients {
+                description,
+                invalid_recipients,
+            } => {
+                write!(f, "JMAP invalidRecipients")?;
+                if !invalid_recipients.is_empty() {
+                    write!(f, " [{}]", invalid_recipients.join(", "))?;
+                }
+                if let Some(description) = description {
+                    write!(f, ": {description}")?;
+                }
+                Ok(())
+            }
+            Self::ForbiddenFrom { description } => write_described(f, "forbiddenFrom", description),
+            Self::ForbiddenMailFrom { description } => {
+                write_described(f, "forbiddenMailFrom", description)
+            }
+            Self::ForbiddenToSend { description } => {
+                write_described(f, "forbiddenToSend", description)
+            }
+            Self::CannotUnsendMessage { description } => {
+                write_described(f, "cannotUnsend", description)
+            }
+            Self::InvalidEmail { description } => write_described(f, "invalidEmail", description),
+            Self::TooLarge {
+                description,
+                max_size,
+            } => {
+                write_described(f, "tooLarge", description)?;
+                match max_size {
+                    Some(max) => write!(f, " (at most {max} octets)"),
+                    None => Ok(()),
+                }
+            }
+            Self::Forbidden { description } => write_described(f, "forbidden", description),
+            Self::OverQuota { description } => write_described(f, "overQuota", description),
+            Self::RateLimit { description } => write_described(f, "rateLimit", description),
+            Self::NotFound { description } => write_described(f, "notFound", description),
+            Self::InvalidProperties {
+                description,
+                properties,
+            } => write_properties(f, description, properties),
+            Self::Other {
+                type_name,
+                description,
+            } => write_described(f, type_name, description),
+        }
+    }
+}
 
 /// The undo status of an email submission (RFC 8621 §7.1).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -135,179 +322,12 @@ pub struct JmapDeliveryStatus {
     pub displayed: JmapDisplayed,
 }
 
-/// Per-object error returned in `EmailSubmission/set` responses
-/// (RFC 8621 §7.5); shared by the create (`set`) and cancel flows.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum JmapEmailSubmissionSetItemError {
-    /// The message had too many recipients (RFC 8621 §7.5).
-    TooManyRecipients {
-        /// Optional human-readable detail.
-        description: Option<String>,
-        /// The most recipients the server accepts.
-        #[serde(default, rename = "maxRecipients")]
-        max_recipients: Option<u64>,
-    },
-    /// The message had no recipients (RFC 8621 §7.5).
-    NoRecipients {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// One or more recipient addresses were invalid (RFC 8621 §7.5).
-    InvalidRecipients {
-        /// Optional human-readable detail.
-        description: Option<String>,
-        /// The recipient addresses the server refused.
-        #[serde(default, rename = "invalidRecipients")]
-        invalid_recipients: Vec<String>,
-    },
-    /// The From address is not permitted for this identity (RFC 8621 §7.5).
-    ForbiddenFrom {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// The MAIL FROM address is not permitted (RFC 8621 §7.5).
-    ForbiddenMailFrom {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// This user is not permitted to send email (RFC 8621 §7.5).
-    ForbiddenToSend {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// The submission cannot be unsent (RFC 8621 §7.5).
-    #[serde(alias = "cannotUnsend")]
-    CannotUnsendMessage {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// The email object was not a valid message (RFC 8621 §7.5).
-    InvalidEmail {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// The email is larger than the server sends (RFC 8621 §7.5).
-    TooLarge {
-        /// Optional human-readable detail.
-        description: Option<String>,
-        /// The largest email the server sends, in octets.
-        #[serde(default, rename = "maxSize")]
-        max_size: Option<u64>,
-    },
-    /// Standard set error (RFC 8620 §5.3): the submission is not allowed.
-    Forbidden {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): the submission would exceed a
-    /// quota.
-    OverQuota {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): too many submissions lately,
-    /// to try again later.
-    RateLimit {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): target id not found.
-    NotFound {
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-    /// Standard set error (RFC 8620 §5.3): one or more properties were invalid.
-    InvalidProperties {
-        /// Optional human-readable detail.
-        description: Option<String>,
-        /// The invalid property names.
-        #[serde(default)]
-        properties: Vec<String>,
-    },
-    /// A set error type this library does not model, kept as the server
-    /// named it.
-    #[serde(untagged)]
-    Other {
-        /// The error type, empty when the server named none.
-        #[serde(rename = "type")]
-        type_name: String,
-        /// Optional human-readable detail.
-        description: Option<String>,
-    },
-}
-
-impl fmt::Display for JmapEmailSubmissionSetItemError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyRecipients {
-                description,
-                max_recipients,
-            } => {
-                write_described(f, "tooManyRecipients", description)?;
-                match max_recipients {
-                    Some(max) => write!(f, " (at most {max} recipients)"),
-                    None => Ok(()),
-                }
-            }
-            Self::NoRecipients { description } => write_described(f, "noRecipients", description),
-            Self::InvalidRecipients {
-                description,
-                invalid_recipients,
-            } => {
-                write!(f, "JMAP invalidRecipients")?;
-                if !invalid_recipients.is_empty() {
-                    write!(f, " [{}]", invalid_recipients.join(", "))?;
-                }
-                if let Some(description) = description {
-                    write!(f, ": {description}")?;
-                }
-                Ok(())
-            }
-            Self::ForbiddenFrom { description } => write_described(f, "forbiddenFrom", description),
-            Self::ForbiddenMailFrom { description } => {
-                write_described(f, "forbiddenMailFrom", description)
-            }
-            Self::ForbiddenToSend { description } => {
-                write_described(f, "forbiddenToSend", description)
-            }
-            Self::CannotUnsendMessage { description } => {
-                write_described(f, "cannotUnsend", description)
-            }
-            Self::InvalidEmail { description } => write_described(f, "invalidEmail", description),
-            Self::TooLarge {
-                description,
-                max_size,
-            } => {
-                write_described(f, "tooLarge", description)?;
-                match max_size {
-                    Some(max) => write!(f, " (at most {max} octets)"),
-                    None => Ok(()),
-                }
-            }
-            Self::Forbidden { description } => write_described(f, "forbidden", description),
-            Self::OverQuota { description } => write_described(f, "overQuota", description),
-            Self::RateLimit { description } => write_described(f, "rateLimit", description),
-            Self::NotFound { description } => write_described(f, "notFound", description),
-            Self::InvalidProperties {
-                description,
-                properties,
-            } => write_properties(f, description, properties),
-            Self::Other {
-                type_name,
-                description,
-            } => write_described(f, type_name, description),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
 
+    use crate::rfc8621::email_submission::JmapEmailSubmissionSetItemError;
     use serde_json::{from_value, json};
-
-    use super::JmapEmailSubmissionSetItemError;
 
     #[test]
     fn a_refusal_reads_as_its_type_and_description() {

@@ -1,59 +1,43 @@
-//! JMAP `Calendar/get` coroutine (draft-ietf-jmap-calendars-27): wraps
-//! the generic [`JmapGet`] with the JMAP-Calendars capability set.
+//! # Calendar/get
+//!
+//! JMAP `Calendar/get` coroutine (draft-ietf-jmap-calendars-27): the
+//! generic [`jmap_get`] with the JMAP-Calendars capability set.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     calendars::calendar::get::{JmapCalendarGet, JmapCalendarGetOptions},
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
+//!     calendars::calendar::get::JmapCalendarGetOptions,
+//!     client::{JmapClientState, JmapRun},
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:calendars": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapCalendarGet::new(&session, &auth, JmapCalendarGetOptions::default()).unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let opts = JmapCalendarGetOptions::default();
+//! let out = app.jmap_calendar_get(&mut state, opts).unwrap();
 //!
 //! println!("{} calendars", out.calendars.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     string::{String, ToString},
@@ -61,20 +45,58 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Serialize, Serializer};
-use thiserror::Error;
 
 use crate::{
     calendars::{JMAP_CALENDARS_CAPABILITY, calendar::JmapCalendar},
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         get::*,
         session::{JmapSession, JmapSessionAccountError},
     },
 };
+
+/// Failure causes during a JMAP `Calendar/get` flow.
+#[derive(Debug)]
+pub enum JmapCalendarGetError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The inner generic get coroutine failed.
+    Get(JmapGetError),
+}
+
+impl fmt::Display for JmapCalendarGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Calendar/get failed"),
+            Self::Get(..) => f.write_str("JMAP Calendar/get failed"),
+        }
+    }
+}
+
+impl Error for JmapCalendarGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Get(err) => Some(err),
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapCalendarGetError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapGetError> for JmapCalendarGetError {
+    fn from(err: JmapGetError) -> Self {
+        Self::Get(err)
+    }
+}
 
 /// [`JmapCalendar`] properties requestable in `Calendar/get`
 /// (draft-ietf-jmap-calendars).
@@ -137,18 +159,7 @@ impl Serialize for JmapCalendarProperty {
     }
 }
 
-/// Failure causes during a JMAP `Calendar/get` flow.
-#[derive(Debug, Error)]
-pub enum JmapCalendarGetError {
-    /// The session names no account to address the call to.
-    #[error("JMAP Calendar/get failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The inner generic get coroutine failed.
-    #[error("JMAP Calendar/get failed: {0}")]
-    Get(#[from] JmapGetError),
-}
-
-/// Options for [`JmapCalendarGet::new`].
+/// Options for [`jmap_calendar_get`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapCalendarGetOptions {
     /// Restrict the fetch to these Calendar IDs; `None` fetches all.
@@ -157,7 +168,7 @@ pub struct JmapCalendarGetOptions {
     pub properties: Option<Vec<JmapCalendarProperty>>,
 }
 
-/// Successful terminal output of [`JmapCalendarGet`].
+/// Successful output of [`jmap_calendar_get`].
 #[derive(Clone, Debug)]
 pub struct JmapCalendarGetOutput {
     /// The fetched calendars.
@@ -166,72 +177,46 @@ pub struct JmapCalendarGetOutput {
     pub not_found: Vec<String>,
     /// The new server state after the call.
     pub new_state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Calendar/get` method.
-pub struct JmapCalendarGet {
-    state: State,
-}
+/// Fetches calendars (`Calendar/get`).
+pub async fn jmap_calendar_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    opts: JmapCalendarGetOptions,
+) -> Result<JmapCalendarGetOutput, JmapCalendarGetError> {
+    let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
 
-impl JmapCalendarGet {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        opts: JmapCalendarGetOptions,
-    ) -> Result<Self, JmapCalendarGetError> {
-        let account_id = String::from(session.account_for(JMAP_CALENDARS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let properties = opts
+        .properties
+        .map(|props| props.iter().map(ToString::to_string).collect());
 
-        let properties = opts
-            .properties
-            .map(|props| props.iter().map(ToString::to_string).collect());
+    let get = jmap_get::<_, JmapCalendar>(
+        io,
+        account_id,
+        http_auth,
+        &session.api_url,
+        "Calendar/get",
+        vec![
+            JMAP_CORE_CAPABILITY.into(),
+            JMAP_CALENDARS_CAPABILITY.into(),
+        ],
+        JmapGetOptions {
+            ids: opts.ids,
+            properties,
+        },
+    );
 
-        Ok(Self {
-            state: State::Get(JmapGet::new(
-                account_id,
-                http_auth,
-                api_url,
-                "Calendar/get",
-                vec![
-                    JMAP_CORE_CAPABILITY.into(),
-                    JMAP_CALENDARS_CAPABILITY.into(),
-                ],
-                JmapGetOptions {
-                    ids: opts.ids,
-                    properties,
-                },
-            )?),
-        })
-    }
-}
+    let JmapGetOutput {
+        list,
+        not_found,
+        state,
+    } = get.await?;
 
-impl JmapCoroutine for JmapCalendarGet {
-    type Yield = JmapYield;
-    type Return = Result<JmapCalendarGetOutput, JmapCalendarGetError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Get(get) => {
-                let JmapGetOutput {
-                    list,
-                    not_found,
-                    state,
-                    keep_alive,
-                } = jmap_try!(get, arg);
-                JmapCoroutineState::Complete(Ok(JmapCalendarGetOutput {
-                    calendars: list,
-                    not_found,
-                    new_state: state,
-                    keep_alive,
-                }))
-            }
-        }
-    }
-}
-
-enum State {
-    Get(JmapGet<JmapCalendar>),
+    Ok(JmapCalendarGetOutput {
+        calendars: list,
+        not_found,
+        new_state: state,
+    })
 }

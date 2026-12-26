@@ -1,4 +1,9 @@
+//! # Stalwart tests
+//!
+//! End-to-end JMAP tests against a local Stalwart server.
+
 use io_http::rfc7617::basic::HttpAuthBasic;
+use secrecy::SecretString;
 
 mod common;
 
@@ -18,6 +23,8 @@ mod common;
 #[test]
 #[ignore = "requires a running Stalwart instance on localhost:8080 and --include-ignored"]
 fn stalwart() {
-    let creds = HttpAuthBasic::new("test@pimalaya.org", "P!malaya-test-2026").to_authorization();
+    let password = SecretString::from("P!malaya-test-2026");
+    let creds = HttpAuthBasic::new("test@pimalaya.org", password).unwrap();
+    let creds = creds.to_authorization();
     common::run_jmap("localhost", 8080, &creds, "test@pimalaya.org");
 }

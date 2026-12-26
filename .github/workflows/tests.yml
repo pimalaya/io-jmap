@@ -22,7 +22,12 @@ jobs:
           extraPullNames: nix-community
       - run: nix develop -c cargo test --test fastmail -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
+          FASTMAIL_EMAIL: ${{ secrets.FASTMAIL_EMAIL }}
+          FASTMAIL_API_TOKEN: ${{ secrets.FASTMAIL_API_TOKEN }}
+      - run: nix develop -c cargo test --features pim,vcard,ical --test pim fastmail -- --ignored
+        env:
+          RUST_LOG: debug
           FASTMAIL_EMAIL: ${{ secrets.FASTMAIL_EMAIL }}
           FASTMAIL_API_TOKEN: ${{ secrets.FASTMAIL_API_TOKEN }}
 
@@ -41,4 +46,7 @@ jobs:
       - run: ./tests/stalwart.sh
       - run: nix develop -c cargo test --test stalwart -- --ignored
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
+      - run: nix develop -c cargo test --features pim,vcard,ical --test pim stalwart -- --ignored
+        env:
+          RUST_LOG: debug

@@ -1,3 +1,5 @@
+//! # Address books
+//!
 //! JMAP for Contacts: AddressBook (RFC 9610 §2).
 
 use alloc::{collections::BTreeMap, string::String};

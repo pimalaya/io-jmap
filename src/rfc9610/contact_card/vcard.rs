@@ -7,6 +7,10 @@
 //! counterpart riding the vCardProps and JSPROP escape hatches. FN maps from
 //! `name.full` alone, never composed from the name components.
 
+use core::{error::Error, fmt};
+
+use alloc::boxed::Box;
+
 #[cfg(feature = "client")]
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -14,11 +18,7 @@ use alloc::string::{String, ToString};
 #[cfg(feature = "client")]
 use serde_json::Map;
 use serde_json::Value;
-use thiserror::Error;
-use vcard::{
-    tree::{cst::VcardCst, error::VcardParseError},
-    vcard::Vcard,
-};
+use vcard::{tree::cst::VcardCst, vcard::Vcard};
 
 use crate::rfc9610::contact_card::JmapContactCard;
 #[cfg(feature = "client")]
@@ -41,7 +41,8 @@ impl JmapContactCard {
     /// Converts a vCard to a card with no id and no address book, the shape
     /// a `ContactCard/set` create takes once given its `addressBookIds`.
     pub fn from_vcard(vcard: &str) -> Result<Self, JmapContactCardVcardError> {
-        let cst = VcardCst::parse(vcard).map_err(JmapContactCardVcardError::Parse)?;
+        let cst = VcardCst::parse(vcard)
+            .map_err(|err| JmapContactCardVcardError::Parse(Box::new(err)))?;
 
         match cst.decode().to_jscontact() {
             Value::Object(card) => Ok(Self {
@@ -79,14 +80,30 @@ impl JmapContactCard {
 }
 
 /// A vCard that cannot become a ContactCard.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum JmapContactCardVcardError {
     /// The vCard does not parse.
-    #[error("Invalid vCard: {0}")]
-    Parse(#[source] VcardParseError),
+    Parse(Box<dyn Error + Send + Sync>),
     /// The conversion produced no JSContact Card object.
-    #[error("JSContact conversion did not produce a card object")]
     NotCard,
+}
+
+impl fmt::Display for JmapContactCardVcardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(..) => f.write_str("Invalid vCard"),
+            Self::NotCard => f.write_str("JSContact conversion did not produce a card object"),
+        }
+    }
+}
+
+impl Error for JmapContactCardVcardError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Parse(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 /// The top-level members of `card` differing from `base`, and a null for
@@ -110,16 +127,18 @@ fn diff(card: Map<String, Value>, base: &Map<String, Value>) -> BTreeMap<String,
     patch
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vcard"))]
 mod tests {
+    #[cfg(feature = "client")]
+    use core::error::Error;
+
     #[cfg(feature = "client")]
     use alloc::string::ToString;
 
+    use crate::rfc9610::contact_card::JmapContactCard;
     #[cfg(feature = "client")]
     use serde_json::Value;
     use serde_json::json;
-
-    use crate::rfc9610::contact_card::JmapContactCard;
 
     const VCARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:abc\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nTEL:+33612345678\r\nEND:VCARD\r\n";
 
@@ -172,10 +191,12 @@ mod tests {
     #[test]
     fn invalid_vcard_is_refused() {
         let err = JmapContactCard::from_vcard("not a vcard").unwrap_err();
-        assert!(err.to_string().starts_with("Invalid vCard: "), "{err}");
+        assert_eq!(err.to_string(), "Invalid vCard");
+        assert!(err.source().is_some(), "{err:?}");
 
         let err = JmapContactCard::update_from_vcard(VCARD, Some("")).unwrap_err();
-        assert!(err.to_string().starts_with("Invalid vCard: "), "{err}");
+        assert_eq!(err.to_string(), "Invalid vCard");
+        assert!(err.source().is_some(), "{err:?}");
     }
 
     #[cfg(feature = "client")]

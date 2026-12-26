@@ -32,3 +32,12 @@ FASTMAIL_API_TOKEN="Bearer <token>" FASTMAIL_EMAIL="user@fastmail.com" cargo tes
 ```
 
 Both flows create a test mailbox, import an email, exercise query/get/set/thread, and clean everything up on success.
+
+The binding to io-pim has its own flows on the same two servers, one for the mail, one for the contacts and one for the calendars, FASTMAIL_API_TOKEN being the token alone here. The contacts of Fastmail need a token whose scopes include `urn:ietf:params:jmap:contacts`, its calendars `urn:ietf:params:jmap:calendars`, and each is skipped without it:
+
+```sh
+cargo test --features pim,vcard,ical --test pim stalwart -- --ignored
+FASTMAIL_API_TOKEN="<token>" FASTMAIL_EMAIL="user@fastmail.com" cargo test --features pim,vcard,ical --test pim fastmail -- --ignored
+```
+
+To run beside another server on port 8080, give tests/stalwart.sh a `STALWART_NAME` and a `STALWART_PORT`, and the pim tests the matching `STALWART_URL`.

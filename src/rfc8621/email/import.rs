@@ -1,3 +1,5 @@
+//! # Email/import
+//!
 //! JMAP `Email/import` coroutine (RFC 8621 §4.9): imports RFC 5322 messages
 //! (previously uploaded as blobs) into mailboxes. JMAP equivalent of IMAP
 //! `APPEND`.
@@ -5,35 +7,33 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     collections::BTreeMap,
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::collections::BTreeMap;
 //!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc8621::email::import::{JmapEmailImport, JmapEmailImportArgs},
+//!     client::{JmapClientState, JmapRun},
+//!     rfc8621::email::import::JmapEmailImportArgs,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
 //! let mut emails = BTreeMap::new();
 //! emails.insert(
 //!     "c1".to_string(),
@@ -44,62 +44,93 @@
 //!         received_at: None,
 //!     },
 //! );
-//! let mut coroutine = JmapEmailImport::new(&session, &auth, emails).unwrap();
-//! let mut arg = None;
+//! let out = app.jmap_email_import(&mut state, emails).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
-//!
-//! println!("{} created", out.created.len());
+//! println!("{} imported", out.created.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
-use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use serde_json::value::RawValue;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
-        error::{JmapMethodError, write_described, write_properties},
-        request::JmapBatch,
-        send::*,
+        error::{JmapMethodError, jmap_set_item_error, write_described, write_properties},
+        send::{JmapSendError, jmap_call_error, jmap_request_one, jmap_send_one},
         session::{JmapSession, JmapSessionAccountError},
         set::SetResponse,
     },
     rfc8621::{JMAP_MAIL_CAPABILITY, email::JmapEmail},
 };
 
-/// Arguments for importing a single RFC 5322 message via `Email/import`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JmapEmailImportArgs {
-    /// Blob ID of the RFC 5322 message.
-    pub blob_id: String,
-    /// `{ mailbox-id -> true }` for destination mailboxes.
-    pub mailbox_ids: BTreeMap<String, bool>,
-    /// `{ keyword -> true }` to set on the imported email.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keywords: Option<BTreeMap<String, bool>>,
-    /// RFC 3339 override for `receivedAt`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub received_at: Option<String>,
+/// Failure causes during a JMAP `Email/import` flow.
+#[derive(Debug)]
+pub enum JmapEmailImportError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The response carried no method response.
+    MissingResponse,
+    /// The inner send coroutine failed.
+    Send(JmapSendError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The method response could not be parsed.
+    ParseResponse(serde_json::Error),
+    /// The server returned a method-level error.
+    Method(JmapMethodError),
+}
+
+impl fmt::Display for JmapEmailImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP Email/import failed"),
+            Self::MissingResponse => {
+                f.write_str("JMAP Email/import failed: missing response in method_responses")
+            }
+            Self::Send(..) => f.write_str("JMAP Email/import failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP Email/import failed: serialize args"),
+            Self::ParseResponse(..) => f.write_str("JMAP Email/import failed: parse response"),
+            Self::Method(..) => f.write_str("JMAP Email/import failed"),
+        }
+    }
+}
+
+impl Error for JmapEmailImportError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseResponse(err) => Some(err),
+            Self::Method(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapEmailImportError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapEmailImportError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<JmapMethodError> for JmapEmailImportError {
+    fn from(err: JmapMethodError) -> Self {
+        Self::Method(err)
+    }
 }
 
 /// Per-object error returned in `Email/import` responses (RFC 8621 §4.8).
@@ -167,6 +198,17 @@ pub enum JmapEmailImportItemError {
     },
 }
 
+jmap_set_item_error!(JmapEmailImportItemError {
+    AlreadyExists => "alreadyExists",
+    InvalidEmail => "invalidEmail",
+    NotFound => "notFound",
+    InvalidProperties => "invalidProperties",
+    Forbidden => "forbidden",
+    OverQuota => "overQuota",
+    TooLarge => "tooLarge",
+    RateLimit => "rateLimit",
+});
+
 impl fmt::Display for JmapEmailImportItemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -198,30 +240,25 @@ impl fmt::Display for JmapEmailImportItemError {
     }
 }
 
-/// Failure causes during a JMAP `Email/import` flow.
-#[derive(Debug, Error)]
-pub enum JmapEmailImportError {
-    /// The session names no account to address the call to.
-    #[error("JMAP Email/import failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The response carried no method response.
-    #[error("JMAP Email/import failed: missing response in method_responses")]
-    MissingResponse,
-    /// The inner send coroutine failed.
-    #[error("JMAP Email/import failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP Email/import failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The method response could not be parsed.
-    #[error("JMAP Email/import failed: parse response: {0}")]
-    ParseResponse(#[source] serde_json::Error),
-    /// The server returned a method-level error.
-    #[error("JMAP Email/import failed: {0}")]
-    Method(#[from] JmapMethodError),
+/// Arguments for importing a single RFC 5322 message via `Email/import`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapEmailImportArgs {
+    /// Blob ID of the RFC 5322 message.
+    pub blob_id: String,
+    /// `{ mailbox-id -> true }` for destination mailboxes.
+    pub mailbox_ids: BTreeMap<String, bool>,
+    /// `{ keyword -> true }` to set on the imported email.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<BTreeMap<String, bool>>,
+    /// RFC 3339 override for `receivedAt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<String>,
 }
 
-/// Successful terminal output of [`JmapEmailImport`].
+jmap_call_error!(JmapEmailImportError);
+
+/// Successful output of [`jmap_email_import`].
 #[derive(Clone, Debug)]
 pub struct JmapEmailImportOutput {
     /// The new server state after the call.
@@ -230,85 +267,63 @@ pub struct JmapEmailImportOutput {
     pub created: BTreeMap<String, JmapEmail>,
     /// The failed imports, keyed by client id.
     pub not_created: BTreeMap<String, JmapEmailImportItemError>,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the JMAP `Email/import` method.
-pub struct JmapEmailImport {
-    state: State,
-}
-
-impl JmapEmailImport {
-    /// `emails` maps client-assigned IDs to [`JmapEmailImportArgs`] descriptors.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        emails: BTreeMap<String, JmapEmailImportArgs>,
-    ) -> Result<Self, JmapEmailImportError> {
-        let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
-        let api_url = &session.api_url;
-
-        let args = serde_json::to_value(EmailImportArgs { account_id, emails })
-            .map_err(JmapEmailImportError::SerializeArgs)?;
-
-        let mut batch = JmapBatch::new();
-        batch.add("Email/import", args);
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_MAIL_CAPABILITY.into(),
-        ]);
-
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
-
-impl JmapCoroutine for JmapEmailImport {
-    type Yield = JmapYield;
-    type Return = Result<JmapEmailImportOutput, JmapEmailImportError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
-
-                let Some((name, args, _)) = response.method_responses.into_iter().next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapEmailImportError::MissingResponse,
-                    ));
-                };
-
-                if name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(err.into()));
-                }
-
-                match serde_json::from_str::<SetResponse<JmapEmail, JmapEmailImportItemError>>(
-                    args.get(),
-                ) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapEmailImportOutput {
-                        new_state: r.new_state.unwrap_or_default(),
-                        created: r.created.unwrap_or_default(),
-                        not_created: r.not_created.unwrap_or_default(),
-                        keep_alive,
-                    })),
-                    Err(err) => {
-                        JmapCoroutineState::Complete(Err(JmapEmailImportError::ParseResponse(err)))
-                    }
-                }
+impl JmapEmailImportOutput {
+    /// What the import keyed `key` gave, a refusal read first.
+    pub fn imported(mut self, key: &str) -> JmapEmailImported {
+        match self.not_created.remove(key) {
+            Some(JmapEmailImportItemError::AlreadyExists { existing_id, .. }) => {
+                JmapEmailImported::Existing(existing_id)
             }
+            Some(err) => JmapEmailImported::Refused(err),
+            None => match self.created.remove(key) {
+                Some(email) => JmapEmailImported::Created(email.id),
+                None => JmapEmailImported::Missing,
+            },
         }
     }
 }
 
-enum State {
-    Send(JmapSend),
+/// What the import of one message gave
+/// ([`JmapEmailImportOutput::imported`]).
+#[derive(Clone, Debug)]
+pub enum JmapEmailImported {
+    /// The email it created, with its id when the server named it.
+    Created(Option<String>),
+    /// The email holding the same bytes already, which a server forbidding
+    /// duplicates names on `alreadyExists` (RFC 8621 §4.8).
+    Existing(String),
+    /// The SetError the server refused the import with.
+    Refused(JmapEmailImportItemError),
+    /// The answer names the import neither created nor refused.
+    Missing,
+}
+
+/// Imports uploaded RFC 5322 messages into mailboxes (`Email/import`).
+///
+/// `emails` maps client-assigned IDs to [`JmapEmailImportArgs`] descriptors.
+pub async fn jmap_email_import<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    emails: BTreeMap<String, JmapEmailImportArgs>,
+) -> Result<JmapEmailImportOutput, JmapEmailImportError> {
+    let account_id = String::from(session.account_for(JMAP_MAIL_CAPABILITY)?);
+    let args = EmailImportArgs { account_id, emails };
+
+    let using = vec![JMAP_CORE_CAPABILITY.into(), JMAP_MAIL_CAPABILITY.into()];
+    let request = jmap_request_one("Email/import", using, &args)
+        .map_err(JmapEmailImportError::SerializeArgs)?;
+    let args: Box<RawValue> = jmap_send_one(io, http_auth, &session.api_url, &request).await?;
+    let response: SetResponse<JmapEmail, JmapEmailImportItemError> =
+        serde_json::from_str(args.get()).map_err(JmapEmailImportError::ParseResponse)?;
+
+    Ok(JmapEmailImportOutput {
+        new_state: response.new_state.unwrap_or_default(),
+        created: response.created.unwrap_or_default(),
+        not_created: response.not_created.unwrap_or_default(),
+    })
 }
 
 #[derive(Serialize)]
@@ -322,114 +337,20 @@ struct EmailImportArgs {
 mod tests {
     use alloc::{format, string::ToString};
 
-    use super::*;
+    use serde_json::{from_value, json};
 
-    /// Runs one `Email/import` of `m0` against the response `body`.
-    fn import(body: &[u8]) -> JmapEmailImportOutput {
-        let session: JmapSession = serde_json::from_value(serde_json::json!({
-            "username": "",
-            "accounts": {},
-            "primaryAccounts": { "urn:ietf:params:jmap:mail": "a1" },
-            "capabilities": {},
-            "apiUrl": "https://api.example.com/jmap/",
-            "downloadUrl": "",
-            "uploadUrl": "",
-            "eventSourceUrl": "",
-            "state": "",
-        }))
-        .unwrap();
-        let import = JmapEmailImportArgs {
-            blob_id: "b1".to_string(),
-            mailbox_ids: BTreeMap::from([("drafts".to_string(), true)]),
-            keywords: None,
-            received_at: None,
-        };
-        let emails = BTreeMap::from([("m0".to_string(), import)]);
-        let mut coroutine =
-            JmapEmailImport::new(&session, &SecretString::from("Bearer t"), emails).unwrap();
-
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
-
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsWrite(_))
-        ));
-        assert!(matches!(
-            coroutine.resume(None),
-            JmapCoroutineState::Yielded(JmapYield::WantsRead)
-        ));
-        let JmapCoroutineState::Complete(Ok(out)) = coroutine.resume(Some(&reply)) else {
-            panic!("the import did not complete");
-        };
-
-        out
-    }
-
-    /// Fastmail answers `notCreated: null` when every import landed, which
-    /// RFC 8620 §5.3 allows of a create map.
-    #[test]
-    fn a_null_map_reads_as_empty() {
-        let out = import(
-            br#"{
-                "methodResponses": [["Email/import", {
-                    "accountId": "a1", "oldState": "e1", "newState": "e2",
-                    "created": {"m0": {"id": "E1", "blobId": "b1"}}, "notCreated": null
-                }, "c0"]],
-                "sessionState": "s1"
-            }"#,
-        );
-
-        assert!(out.not_created.is_empty());
-        assert_eq!(out.created["m0"].id.as_deref(), Some("E1"));
-    }
-
-    /// Fastmail refuses an import of a message the account holds with
-    /// `alreadyExists`, naming the existing email (RFC 8621 §4.8).
-    #[test]
-    fn a_duplicate_names_the_existing_email() {
-        let out = import(
-            br#"{
-                "methodResponses": [["Email/import", {
-                    "accountId": "a1", "oldState": "e1", "newState": "e1",
-                    "created": null,
-                    "notCreated": {"m0": {"type": "alreadyExists", "existingId": "E1"}}
-                }, "c0"]],
-                "sessionState": "s1"
-            }"#,
-        );
-
-        assert!(matches!(
-            &out.not_created["m0"],
-            JmapEmailImportItemError::AlreadyExists { existing_id, .. } if existing_id == "E1"
-        ));
-        assert_eq!(
-            out.not_created["m0"].to_string(),
-            "JMAP alreadyExists (existing id E1)"
-        );
-    }
+    use crate::rfc8621::email::import::*;
 
     #[test]
-    fn an_unmodelled_error_keeps_its_type_and_description() {
-        let out = import(
-            br#"{
-                "methodResponses": [["Email/import", {
-                    "accountId": "a1", "oldState": "e1", "newState": "e1",
-                    "notCreated": {"m0": {"type": "blobNotFound", "description": "gone"}}
-                }, "c0"]],
-                "sessionState": "s1"
-            }"#,
-        );
-
-        assert!(matches!(
-            &out.not_created["m0"],
-            JmapEmailImportItemError::Other { type_name, description }
-                if type_name == "blobNotFound" && description.as_deref() == Some("gone")
-        ));
-        assert_eq!(out.not_created["m0"].to_string(), "JMAP blobNotFound: gone");
+    fn the_standard_set_errors_are_typed() {
+        for name in ["forbidden", "overQuota", "tooLarge", "rateLimit"] {
+            let error = json!({"type": name, "description": "d"});
+            let refused: JmapEmailImportItemError = from_value(error).unwrap();
+            assert!(
+                !matches!(refused, JmapEmailImportItemError::Other { .. }),
+                "{name}"
+            );
+            assert_eq!(refused.to_string(), format!("JMAP {name}: d"));
+        }
     }
 }

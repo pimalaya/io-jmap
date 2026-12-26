@@ -1,3 +1,5 @@
+//! # ContactCard/query
+//!
 //! Batched JMAP `ContactCard/query` + `ContactCard/get` coroutine (RFC 9610
 //! §3.1 and §3.3): single HTTP request, server-side `#ids` back-reference
 //! resolves the get against the query results.
@@ -5,67 +7,49 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
-//!
 //! use io_jmap::{
-//!     coroutine::{JmapCoroutine, JmapCoroutineState, JmapYield},
-//!     rfc8620::session::JmapSession,
-//!     rfc9610::contact_card::query::{JmapContactCardQuery, JmapContactCardQueryOptions},
+//!     client::{JmapClientState, JmapRun},
+//!     rfc9610::contact_card::query::JmapContactCardQueryOptions,
 //! };
 //! use secrecy::SecretString;
+//! use url::Url;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negociated)
-//! let mut stream = TcpStream::connect("api.example.com:443").unwrap();
-//! let mut buf = [0u8; 4096];
-//!
-//! let session: JmapSession = serde_json::from_str(r#"{
-//!     "username": "",
-//!     "accounts": {},
-//!     "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a1"},
-//!     "capabilities": {},
-//!     "apiUrl": "https://api.example.com/jmap/",
-//!     "downloadUrl": "",
-//!     "uploadUrl": "",
-//!     "eventSourceUrl": "",
-//!     "state": ""
-//! }"#).unwrap();
+//! let url: Url = "https://api.example.com/".parse().unwrap();
 //! let auth = SecretString::from("Bearer xyz");
-//! let mut coroutine =
-//!     JmapContactCardQuery::new(&session, &auth, JmapContactCardQueryOptions::default())
-//!         .unwrap();
-//! let mut arg = None;
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         JmapCoroutineState::Yielded(JmapYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         JmapCoroutineState::Yielded(JmapYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         JmapCoroutineState::Complete(Ok(out)) => break out,
-//!         JmapCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!     }
-//! };
+//! # use io_net_std::view::NetView;
+//! # use io_free::app;
+//! # app! {
+//! #     net: io_net_std;
+//! #     env: io_env_std;
+//! # }
+//! # struct Config(std::sync::Arc<NetView>);
+//! # impl AsRef<std::sync::Arc<NetView>> for Config {
+//! #     fn as_ref(&self) -> &std::sync::Arc<NetView> {
+//! #         &self.0
+//! #     }
+//! # }
+//! # let config = Config(std::sync::Arc::new(NetView::default()));
+//! let mut app = App::new(&config);
+//! let mut state = JmapClientState::new(auth);
+//! app.jmap_session_get(&mut state, &url).unwrap();
+//! let opts = JmapContactCardQueryOptions::default();
+//! let out = app
+//!     .jmap_contact_card_query(&mut state, opts)
+//!     .unwrap();
 //!
 //! println!("{} cards", out.cards.len());
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{string::String, vec, vec::Vec};
 
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize, Serializer};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    jmap_try,
     rfc8620::{
         JMAP_CORE_CAPABILITY,
         error::JmapMethodError,
@@ -77,6 +61,73 @@ use crate::{
     },
     rfc9610::{JMAP_CONTACTS_CAPABILITY, contact_card::JmapContactCard},
 };
+
+/// Failure causes during a batched JMAP `ContactCard/query` +
+/// `ContactCard/get` flow.
+#[derive(Debug)]
+pub enum JmapContactCardQueryError {
+    /// The session names no account to address the call to.
+    Account(JmapSessionAccountError),
+    /// The response carried no query response.
+    MissingQueryResponse,
+    /// The response carried no get response.
+    MissingGetResponse,
+    /// The inner send coroutine failed.
+    Send(JmapSendError),
+    /// The method arguments could not be serialized.
+    SerializeArgs(serde_json::Error),
+    /// The query response could not be parsed.
+    ParseQueryResponse(serde_json::Error),
+    /// The get response could not be parsed.
+    ParseGetResponse(serde_json::Error),
+    /// The server returned a method-level error for the query call.
+    QueryMethod(JmapMethodError),
+    /// The server returned a method-level error for the get call.
+    GetMethod(JmapMethodError),
+}
+
+impl fmt::Display for JmapContactCardQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Account(..) => f.write_str("JMAP ContactCard/query failed"),
+            Self::MissingQueryResponse => f.write_str("JMAP ContactCard/query failed: missing ContactCard/query response in method_responses"),
+            Self::MissingGetResponse => f.write_str("JMAP ContactCard/query failed: missing ContactCard/get response in method_responses"),
+            Self::Send(..) => f.write_str("JMAP ContactCard/query failed"),
+            Self::SerializeArgs(..) => f.write_str("JMAP ContactCard/query failed: serialize args"),
+            Self::ParseQueryResponse(..) => f.write_str("JMAP ContactCard/query failed: parse ContactCard/query response"),
+            Self::ParseGetResponse(..) => f.write_str("JMAP ContactCard/query failed: parse ContactCard/get response"),
+            Self::QueryMethod(..) => f.write_str("JMAP ContactCard/query failed: ContactCard/query"),
+            Self::GetMethod(..) => f.write_str("JMAP ContactCard/query failed: ContactCard/get"),
+        }
+    }
+}
+
+impl Error for JmapContactCardQueryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Account(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::SerializeArgs(err) => Some(err),
+            Self::ParseQueryResponse(err) => Some(err),
+            Self::ParseGetResponse(err) => Some(err),
+            Self::QueryMethod(err) => Some(err),
+            Self::GetMethod(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<JmapSessionAccountError> for JmapContactCardQueryError {
+    fn from(err: JmapSessionAccountError) -> Self {
+        Self::Account(err)
+    }
+}
+
+impl From<JmapSendError> for JmapContactCardQueryError {
+    fn from(err: JmapSendError) -> Self {
+        Self::Send(err)
+    }
+}
 
 /// Filter for `ContactCard/query` (RFC 9610 §3.3.1); all specified
 /// conditions must apply.
@@ -191,42 +242,7 @@ pub struct JmapContactCardSortComparator {
     pub is_ascending: Option<bool>,
 }
 
-/// Failure causes during a batched JMAP `ContactCard/query` +
-/// `ContactCard/get` flow.
-#[derive(Debug, Error)]
-pub enum JmapContactCardQueryError {
-    /// The session names no account to address the call to.
-    #[error("JMAP ContactCard/query failed: {0}")]
-    Account(#[from] JmapSessionAccountError),
-    /// The response carried no query response.
-    #[error(
-        "JMAP ContactCard/query failed: missing ContactCard/query response in method_responses"
-    )]
-    MissingQueryResponse,
-    /// The response carried no get response.
-    #[error("JMAP ContactCard/query failed: missing ContactCard/get response in method_responses")]
-    MissingGetResponse,
-    /// The inner send coroutine failed.
-    #[error("JMAP ContactCard/query failed: {0}")]
-    Send(#[from] JmapSendError),
-    /// The method arguments could not be serialized.
-    #[error("JMAP ContactCard/query failed: serialize args: {0}")]
-    SerializeArgs(#[source] serde_json::Error),
-    /// The query response could not be parsed.
-    #[error("JMAP ContactCard/query failed: parse ContactCard/query response: {0}")]
-    ParseQueryResponse(#[source] serde_json::Error),
-    /// The get response could not be parsed.
-    #[error("JMAP ContactCard/query failed: parse ContactCard/get response: {0}")]
-    ParseGetResponse(#[source] serde_json::Error),
-    /// The server returned a method-level error for the query call.
-    #[error("JMAP ContactCard/query failed: ContactCard/query: {0}")]
-    QueryMethod(JmapMethodError),
-    /// The server returned a method-level error for the get call.
-    #[error("JMAP ContactCard/query failed: ContactCard/get: {0}")]
-    GetMethod(JmapMethodError),
-}
-
-/// Options for [`JmapContactCardQuery::new`].
+/// Options for [`jmap_contact_card_query`].
 #[derive(Clone, Debug, Default)]
 pub struct JmapContactCardQueryOptions {
     /// Filter criteria; `None` matches all cards.
@@ -242,7 +258,7 @@ pub struct JmapContactCardQueryOptions {
     pub properties: Option<Vec<String>>,
 }
 
-/// Successful terminal output of [`JmapContactCardQuery`].
+/// Successful output of [`jmap_contact_card_query`].
 #[derive(Clone, Debug)]
 pub struct JmapContactCardQueryOutput {
     /// The fetched contact cards.
@@ -255,139 +271,80 @@ pub struct JmapContactCardQueryOutput {
     pub position: u64,
     /// The state the query results were computed at.
     pub query_state: String,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
 }
 
-/// I/O-free coroutine for the combined `ContactCard/query` +
-/// `ContactCard/get` operation.
-pub struct JmapContactCardQuery {
-    state: State,
-}
+/// Queries contact cards and fetches the ones found in the same request
+/// (`ContactCard/query` then `ContactCard/get` on its `#ids`).
+pub async fn jmap_contact_card_query<V: Yields<HttpSend>>(
+    io: Io<V>,
+    session: &JmapSession,
+    http_auth: &SecretString,
+    opts: JmapContactCardQueryOptions,
+) -> Result<JmapContactCardQueryOutput, JmapContactCardQueryError> {
+    let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
 
-impl JmapContactCardQuery {
-    /// Prepares the method call request and builds the coroutine.
-    pub fn new(
-        session: &JmapSession,
-        http_auth: &SecretString,
-        opts: JmapContactCardQueryOptions,
-    ) -> Result<Self, JmapContactCardQueryError> {
-        let account_id = String::from(session.account_for(JMAP_CONTACTS_CAPABILITY)?);
-        let api_url = &session.api_url;
+    let query_args = ContactCardQueryArgs {
+        account_id: &account_id,
+        filter: opts.filter.as_ref(),
+        sort: opts.sort.as_deref(),
+        position: opts.position,
+        limit: opts.limit,
+        calculate_total: true,
+    };
 
-        let query_args = ContactCardQueryArgs {
-            account_id: &account_id,
-            filter: opts.filter.as_ref(),
-            sort: opts.sort.as_deref(),
-            position: opts.position,
-            limit: opts.limit,
-            calculate_total: true,
-        };
+    let mut batch = JmapBatch::new();
+    let query_id = batch.add(
+        "ContactCard/query",
+        serde_json::to_value(&query_args).map_err(JmapContactCardQueryError::SerializeArgs)?,
+    );
 
-        let mut batch = JmapBatch::new();
-        let query_id = batch.add(
-            "ContactCard/query",
-            serde_json::to_value(&query_args).map_err(JmapContactCardQueryError::SerializeArgs)?,
-        );
+    let get_args = ContactCardGetByRefArgs {
+        account_id: &account_id,
+        ids_ref: JmapResultReference {
+            result_of: &query_id,
+            name: "ContactCard/query",
+            path: "/ids",
+        },
+        properties: opts.properties.as_deref(),
+    };
 
-        let get_args = ContactCardGetByRefArgs {
-            account_id: &account_id,
-            ids_ref: JmapResultReference {
-                result_of: &query_id,
-                name: "ContactCard/query",
-                path: "/ids",
-            },
-            properties: opts.properties.as_deref(),
-        };
+    batch.add(
+        "ContactCard/get",
+        serde_json::to_value(&get_args).map_err(JmapContactCardQueryError::SerializeArgs)?,
+    );
 
-        batch.add(
-            "ContactCard/get",
-            serde_json::to_value(&get_args).map_err(JmapContactCardQueryError::SerializeArgs)?,
-        );
+    let request = batch.into_request(vec![
+        JMAP_CORE_CAPABILITY.into(),
+        JMAP_CONTACTS_CAPABILITY.into(),
+    ]);
 
-        let request = batch.into_request(vec![
-            JMAP_CORE_CAPABILITY.into(),
-            JMAP_CONTACTS_CAPABILITY.into(),
-        ]);
+    let response = jmap_send(io, http_auth, &session.api_url, &request).await?;
+    let mut responses = response.method_responses.into_iter();
 
-        Ok(Self {
-            state: State::Send(JmapSend::new(http_auth, api_url, request)?),
-        })
-    }
-}
+    let query = responses
+        .next()
+        .ok_or(JmapContactCardQueryError::MissingQueryResponse)?;
+    let query_args = jmap_method_args(query).map_err(JmapContactCardQueryError::QueryMethod)?;
+    let query_response: ContactCardQueryResponse = serde_json::from_str(query_args.get())
+        .map_err(JmapContactCardQueryError::ParseQueryResponse)?;
 
-impl JmapCoroutine for JmapContactCardQuery {
-    type Yield = JmapYield;
-    type Return = Result<JmapContactCardQueryOutput, JmapContactCardQueryError>;
+    let get = responses
+        .next()
+        .ok_or(JmapContactCardQueryError::MissingGetResponse)?;
+    let get_args = jmap_method_args(get).map_err(JmapContactCardQueryError::GetMethod)?;
+    let get_response: ContactCardGetResponse = serde_json::from_str(get_args.get())
+        .map_err(JmapContactCardQueryError::ParseGetResponse)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> JmapCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let JmapSendOutput {
-                    response,
-                    keep_alive,
-                } = jmap_try!(send, arg);
+    let ids = &query_response.ids;
+    let cards = order_by_ids(get_response.list, ids, |item| item.id.as_deref());
 
-                let mut responses = response.method_responses.into_iter();
-
-                let Some((query_name, query_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapContactCardQueryError::MissingQueryResponse,
-                    ));
-                };
-
-                if query_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(query_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(
-                        JmapContactCardQueryError::QueryMethod(err),
-                    ));
-                }
-
-                let query_response =
-                    match serde_json::from_str::<ContactCardQueryResponse>(query_args.get()) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return JmapCoroutineState::Complete(Err(
-                                JmapContactCardQueryError::ParseQueryResponse(err),
-                            ));
-                        }
-                    };
-
-                let Some((get_name, get_args, _)) = responses.next() else {
-                    return JmapCoroutineState::Complete(Err(
-                        JmapContactCardQueryError::MissingGetResponse,
-                    ));
-                };
-
-                if get_name == "error" {
-                    let err = serde_json::from_str::<JmapMethodError>(get_args.get())
-                        .unwrap_or_else(JmapMethodError::unreadable);
-                    return JmapCoroutineState::Complete(Err(
-                        JmapContactCardQueryError::GetMethod(err),
-                    ));
-                }
-
-                match serde_json::from_str::<ContactCardGetResponse>(get_args.get()) {
-                    Ok(r) => JmapCoroutineState::Complete(Ok(JmapContactCardQueryOutput {
-                        cards: order_by_ids(r.list, &query_response.ids, |item| item.id.as_deref()),
-                        total: query_response.total,
-                        position: query_response.position,
-                        query_state: query_response.query_state,
-                        not_found: r.not_found,
-                        keep_alive,
-                    })),
-                    Err(err) => JmapCoroutineState::Complete(Err(
-                        JmapContactCardQueryError::ParseGetResponse(err),
-                    )),
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(JmapSend),
+    Ok(JmapContactCardQueryOutput {
+        cards,
+        not_found: get_response.not_found,
+        total: query_response.total,
+        position: query_response.position,
+        query_state: query_response.query_state,
+    })
 }
 
 #[derive(Serialize)]

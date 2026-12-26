@@ -10,6 +10,9 @@
 #   1. Write a minimal `config.json` (rocksdb data store only).
 #   2. Start the container with `STALWART_RECOVERY_ADMIN=admin:test` so
 #      a permanent admin exists from first boot (no bootstrap wizard).
+#      `STALWART_PUBLIC_URL` makes the session document name
+#      http://localhost:8080, the origin clients follow, instead of the
+#      container hostname.
 #   3. Wait for `/.well-known/jmap` to respond, then resolve the
 #      admin's JMAP account id.
 #   4. Provision over JMAP `POST /jmap/`:
@@ -19,15 +22,18 @@
 # Host port mapping:
 #   8080 → admin HTTP (JMAP + webadmin at /admin)
 #
+# STALWART_NAME and STALWART_PORT name another container and another host
+# port, to run beside a server holding them.
+#
 # The chosen password is `P!malaya-test-2026`. Stalwart's password
 # strength check rejects shorter / weaker secrets like `test`.
 
 set -eu
 
-NAME="io-jmap-tests"
+NAME="${STALWART_NAME:-io-jmap-tests}"
 ADMIN_PASS="test"
 JMAP_PASS='P!malaya-test-2026'
-ADMIN_PORT=8080
+ADMIN_PORT="${STALWART_PORT:-8080}"
 IMAGE="stalwartlabs/stalwart:v0.16-alpine"
 
 CONFIG=$(mktemp)
@@ -40,6 +46,7 @@ chmod 644 "$CONFIG"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --rm \
     -e "STALWART_RECOVERY_ADMIN=admin:${ADMIN_PASS}" \
+    -e "STALWART_PUBLIC_URL=http://localhost:${ADMIN_PORT}" \
     -v "${CONFIG}:/etc/stalwart/config.json:ro" \
     -p "${ADMIN_PORT}:8080" \
     "$IMAGE" >/dev/null

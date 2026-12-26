@@ -1,3 +1,5 @@
+//! # Calendar events
+//!
 //! JMAP for Calendars: CalendarEvent (draft-ietf-jmap-calendars-27).
 
 use alloc::{collections::BTreeMap, string::String};
@@ -59,4 +61,35 @@ pub struct JmapCalendarEvent {
     /// JSON.
     #[serde(flatten)]
     pub event: serde_json::Map<String, serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::calendars::calendar_event::JmapCalendarEvent;
+
+    #[test]
+    fn calendar_event_get_round_trips() {
+        let entry = json!({
+            "id": "ev1",
+            "calendarIds": {"cal1": true},
+            "@type": "Event",
+            "uid": "abc-123",
+            "title": "Standup",
+        });
+        let event: JmapCalendarEvent = serde_json::from_value(entry).unwrap();
+
+        let json = serde_json::to_string(&event).unwrap();
+        let back: JmapCalendarEvent = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(back.id.as_deref(), Some("ev1"));
+        assert_eq!(back.calendar_ids.get("cal1"), Some(&true));
+        assert_eq!(back.event["uid"], "abc-123");
+        assert_eq!(back.event["title"], "Standup");
+        assert!(
+            !json.contains("utcStart"),
+            "fetch-time-only properties are not sent back: {json}"
+        );
+    }
 }

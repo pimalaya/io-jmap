@@ -1,3 +1,5 @@
+//! # Requests and responses
+//!
 //! JMAP request/response plumbing (RFC 8620 §3): the Request and Response
 //! objects, the batch builder generating call ids, and the result reference
 //! used to back-reference an earlier call within a batch.
@@ -81,5 +83,21 @@ impl JmapBatch {
             method_calls: self.calls,
             created_ids: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::rfc8620::request::*;
+
+    #[test]
+    fn batch_assigns_sequential_ids() {
+        let mut batch = JmapBatch::new();
+        let a = batch.add("A", json!({}));
+        let b = batch.add("B", json!({}));
+        assert_eq!(a, "c0");
+        assert_eq!(b, "c1");
     }
 }

@@ -1,5 +1,23 @@
 [sources]
-allow-org.github = ["pimalaya"]
+allow-git = [
+  "https://github.com/pimalaya/config",
+  "https://github.com/pimalaya/ical",
+  "https://github.com/pimalaya/io-env",
+  "https://github.com/pimalaya/io-env-std",
+  "https://github.com/pimalaya/io-free",
+  "https://github.com/pimalaya/io-fs",
+  "https://github.com/pimalaya/io-http",
+  "https://github.com/pimalaya/io-net",
+  "https://github.com/pimalaya/io-net-std",
+  "https://github.com/pimalaya/io-notify",
+  "https://github.com/pimalaya/io-pim",
+  "https://github.com/pimalaya/io-process",
+  "https://github.com/pimalaya/io-process-std",
+  "https://github.com/pimalaya/io-sasl",
+  "https://github.com/pimalaya/io-socks",
+  "https://github.com/pimalaya/io-time",
+  "https://github.com/pimalaya/io-time-std",
+]
 unknown-git = "deny"
 unknown-registry = "deny"
 
