@@ -397,7 +397,7 @@ dependencies = [
 [[package]]
 name = "ical-rs"
 version = "0.7.3"
-source = "git+https://github.com/pimalaya/ical?branch=master#3be4bdf573a3cdf90f3b803ea32a3adb1367a953"
+source = "git+https://github.com/pimalaya/ical?branch=master#bf3b89ad5d0e56772aacb75f304a7a9c4b590b79"
 dependencies = [
  "jiff 1.1.1",
  "jiff-tzdb",
