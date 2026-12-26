@@ -4,8 +4,8 @@ JMAP client library for Rust
 
 This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole JMAP logic, asking [io-http](https://github.com/pimalaya/io-http)'s HTTP requests of their host, usable anywhere
-- High-level **commands**: `JmapRun` and `JmapRunAsync`, io-free's runners extended with the JMAP methods, called on the application's `app!` catalogue through io-http's layer, one connection per origin; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one)
+- Low-level **I/O-free** coroutines: no_std `async fn`s on [io-free](https://github.com/io-free/io-free) containing the whole JMAP logic, asking [io-http](https://github.com/io-free/io-http)'s HTTP requests of their host, usable anywhere
+- High-level **commands**: `JmapRun` and `JmapRunAsync`, io-free's runners extended with the JMAP methods, called on the application's `app!` catalogue through io-http's layer, one connection per origin; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/io-free/io-net-std) ships one)
 
 ## Table of contents
 
